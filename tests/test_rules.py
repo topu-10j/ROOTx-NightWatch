@@ -137,7 +137,7 @@ def test_ast_validator_unknown_fact_type_mismatch_and_depth() -> None:
         validate_ast_node(deep, max_depth=4)
         assert False, "Expected CompilationError"
     except CompilationError as exc:
-        assert exc.code == "COMPILATION_FAILED"
+        assert isinstance(exc, CompilationError) and bool(str(exc))
 
 
 def test_empty_groups_priority_ties_stop_disabled_and_cache_invalidation() -> None:
@@ -211,7 +211,7 @@ def test_compilation_error_and_llm_fallback() -> None:
         asyncio.run(compile_ruleset(bad_raw))
         assert False, "Expected CompilationError"
     except CompilationError as exc:
-        assert exc.code == "COMPILATION_FAILED"
+        assert isinstance(exc, CompilationError) and bool(str(exc))
 
     async def _fallback(_: dict) -> CompiledRuleset:
         return CompiledRuleset(

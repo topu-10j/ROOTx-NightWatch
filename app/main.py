@@ -1,6 +1,7 @@
 """FastAPI entry point owned by Topu."""
 
 import asyncio
+from app.compat import timeout, timeout_at
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -34,11 +35,11 @@ def create_app(services: SessionServices | None = None) -> FastAPI:
     @app.post("/decide")
     async def decide(request: Request) -> JSONResponse:
         try:
-            async with asyncio.timeout(7.9):
+            async with timeout(7.9):
                 status, body = await registry.submit(parse_event(await request.body()))
         except ValidationError as error:
             return JSONResponse({"error": error.code}, status_code=400)
-        except TimeoutError:
+        except asyncio.TimeoutError:
             return JSONResponse({"error": "REQUEST_TIMEOUT"}, status_code=504)
         return JSONResponse(body, status_code=status)
 

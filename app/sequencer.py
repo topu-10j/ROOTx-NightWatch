@@ -1,6 +1,7 @@
 """Sequencing state owned by Topu's session actor."""
 
 import asyncio
+from app.compat import timeout, timeout_at
 from asyncio import Future, Task
 from dataclasses import dataclass, field
 from json import dumps
@@ -38,9 +39,9 @@ class Sequencer:
             while seq not in self.pending:
                 self.wakeup.clear()
                 try:
-                    async with asyncio.timeout_at(self.gap_deadline):
+                    async with timeout_at(self.gap_deadline):
                         await self.wakeup.wait()
-                except TimeoutError:
+                except asyncio.TimeoutError:
                     return min(self.pending)
             return seq
         finally:

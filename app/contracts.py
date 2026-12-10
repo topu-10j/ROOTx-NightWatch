@@ -1,16 +1,18 @@
+from typing_extensions import NotRequired, TypeAlias, TypedDict
 """Shared wire shapes, rule representations, and module boundaries."""
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Literal, NotRequired, Protocol, TypedDict
+from typing_extensions import NotRequired
+from typing import Any, Literal, Protocol
 
-type JsonValue = str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]
-type Event = dict[str, Any]
-type FactValue = JsonValue
-type Facts = dict[str, FactValue]
-type Decision = Literal["APPROVE", "HOLD", "DECLINE"]
-type RuleReason = Literal[
+JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
+Event: TypeAlias = dict[str, Any]
+FactValue: TypeAlias = JsonValue
+Facts: TypeAlias = dict[str, FactValue]
+Decision: TypeAlias = Literal["APPROVE", "HOLD", "DECLINE"]
+RuleReason: TypeAlias = Literal[
     "ACCOUNT_TAKEOVER",
     "MULE_ACTIVITY",
     "SOCIAL_ENGINEERING_SCAM",
@@ -18,10 +20,10 @@ type RuleReason = Literal[
     "DORMANT_REACTIVATION",
     "NONE",
 ]
-type ReasonCode = RuleReason | Literal[
+ReasonCode: TypeAlias = RuleReason | Literal[
     "ACCOUNT_FROZEN", "INSUFFICIENT_FUNDS", "HOLD_CAPACITY_EXCEEDED"
 ]
-type ValidationCode = Literal[
+ValidationCode: TypeAlias = Literal[
     "MALFORMED_JSON",
     "MISSING_FIELD",
     "INVALID_FIELD",
@@ -29,15 +31,15 @@ type ValidationCode = Literal[
     "UNKNOWN_SESSION",
     "UNKNOWN_ACCOUNT",
 ]
-type ErrorCode = ValidationCode | Literal[
+ErrorCode: TypeAlias = ValidationCode | Literal[
     "PAYLOAD_MISMATCH", "STALE_SEQ", "COMPILATION_FAILED"
 ]
-type Segment = Literal["STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"]
-type AgeBand = Literal["18-25", "26-35", "36-45", "46-59", "60+"]
-type Rail = Literal["NPSB", "BEFTN", "RTGS", "INTERNAL"]
-type EntryMode = Literal["ONLINE", "POS"]
-type Verdict = Literal["FRAUD", "LEGIT"]
-type Operator = Literal[
+Segment: TypeAlias = Literal["STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"]
+AgeBand: TypeAlias = Literal["18-25", "26-35", "36-45", "46-59", "60+"]
+Rail: TypeAlias = Literal["NPSB", "BEFTN", "RTGS", "INTERNAL"]
+EntryMode: TypeAlias = Literal["ONLINE", "POS"]
+Verdict: TypeAlias = Literal["FRAUD", "LEGIT"]
+Operator: TypeAlias = Literal[
     "eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"
 ]
 
@@ -206,7 +208,7 @@ class TransferEvent(PaymentEvent):
     memo: NotRequired[str | None]
 
 
-type WireEvent = (
+WireEvent: TypeAlias = (
     SessionStartEvent | SessionEndEvent | RulesUpdateEvent | AnalystVerdictEvent
     | BeneficiaryAddEvent | DeviceChangeEvent | LoginEvent | PasswordResetEvent
     | SimSwapEvent | BillPayEvent | CardTxnEvent | MfsCashoutEvent | RemittanceInEvent
@@ -244,11 +246,11 @@ class HealthResponse(TypedDict):
     status: Literal["ok"]
 
 
-type DecisionBody = AckResponse | MoneyResponse
-type Response = tuple[Literal[200], DecisionBody] | tuple[Literal[400, 409, 422], ErrorResponse]
+DecisionBody: TypeAlias = AckResponse | MoneyResponse
+Response: TypeAlias = tuple[Literal[200], DecisionBody] | tuple[Literal[400, 409, 422], ErrorResponse]
 
 
-type Condition = Predicate | AllConditions | AnyCondition | NegatedCondition
+Condition: TypeAlias = "Predicate | AllConditions | AnyCondition | NegatedCondition"
 
 
 class Predicate(TypedDict):
@@ -315,7 +317,7 @@ class ValidationError(Exception):
 class ValidatedDelivery:
     """Original payload for replay comparison and a validated processing view."""
 
-    payload: dict[str, JsonValue]
+    payload: dict[str, "JsonValue"]
     event: Event
 
 
@@ -374,7 +376,7 @@ class SessionState:
     ledger: LedgerState
 
 
-type DecideRules = Callable[[Event], RuleResult]
+DecideRules: TypeAlias = Callable[[Event], RuleResult]
 
 
 @dataclass(frozen=True, slots=True)

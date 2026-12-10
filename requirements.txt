@@ -2,3 +2,4 @@ fastapi==0.166.0
 uvicorn==0.56.0
 httpx==0.29.0
 pytest==9.2.0
+async-timeout>=4.0.3; python_version < "3.11"

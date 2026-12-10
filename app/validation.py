@@ -5,7 +5,8 @@ import math
 import re
 from datetime import date, datetime
 from types import NoneType
-from typing import Literal, NotRequired, TypeAliasType, get_args, get_origin, is_typeddict
+from typing import Literal
+from typing_extensions import NotRequired, TypeAlias as TypeAliasType, get_args, get_origin, is_typeddict
 
 from .contracts import (
     MONEY_IN, MONEY_OUT, Event, SessionConfig, ValidatedDelivery,
@@ -22,7 +23,7 @@ _NONNEGATIVE = {
 }
 _EVENT_TYPES = {
     get_args(model.__annotations__["type"])[0]: model
-    for model in get_args(WireEvent.__value__)
+    for model in get_args(getattr(WireEvent, "__value__", WireEvent))
 }
 
 
@@ -41,7 +42,7 @@ def _json_float(text: str) -> float:
 
 
 def _validate_value(value, model, field: str):
-    if isinstance(model, TypeAliasType):
+    if getattr(model, "__value__", None) is not None and hasattr(model, "__name__"):
         model = model.__value__
     kind = get_origin(model)
     options = get_args(model)

@@ -2,11 +2,11 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias
 
 from .contracts import Event, FactValue
 
-type Aggregate = Literal["count", "sum", "max", "distinct", "latest", "minutes_since"]
+Aggregate: TypeAlias = Literal["count", "sum", "max", "distinct", "latest", "minutes_since"]
 
 
 @dataclass(frozen=True, slots=True)

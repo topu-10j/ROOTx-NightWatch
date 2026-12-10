@@ -1,6 +1,7 @@
 """Session routing and single-writer boundary owned by Topu."""
 
 import asyncio
+from app.compat import timeout, timeout_at
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -75,7 +76,7 @@ class SessionActor:
                     # An expired delivery never enters the pipeline or history.
                     self.state.next_seq = seq + 1
                     del queue.pending[seq]
-                    pending.completion.set_exception(TimeoutError())
+                    pending.completion.set_exception(asyncio.TimeoutError())
                     pending.completion.exception()
                     continue
                 response = await self._process(pending)
@@ -115,10 +116,10 @@ class SessionActor:
     async def _activate(self, raw: RawRuleset, deadline: float) -> Response:
         try:
             if asyncio.get_running_loop().time() >= deadline:
-                raise TimeoutError
-            async with asyncio.timeout_at(deadline):
+                raise asyncio.TimeoutError
+            async with timeout_at(deadline):
                 rules = await self.services.compile_ruleset(deepcopy(raw))
-        except (CompilationError, TimeoutError):
+        except (CompilationError, asyncio.TimeoutError):
             return 422, {"error": "COMPILATION_FAILED"}
         self.state.rules = rules
         return 200, _ack()

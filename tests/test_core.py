@@ -1,4 +1,5 @@
 import asyncio
+from app.compat import timeout, timeout_at
 import json
 from datetime import datetime
 from unittest.mock import Mock
@@ -243,7 +244,7 @@ async def test_sessions_progress_independently_and_waiter_cancellation_isolated(
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
-        async with asyncio.timeout(1):
+        async with timeout(1):
             assert (await http.post("/decide", json=start("S-2"))).json() == ACK
             assert (await http.post("/decide", json=transfer(sid="S-2"))).json()["balance_after"] == 1900
         retry = asyncio.create_task(http.post("/decide", json=first_start))
