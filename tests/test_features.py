@@ -649,9 +649,10 @@ def test_actual_history_store_keeps_pre_rules_update_history_visible():
                   "rules": {"version": "v2", "rules": []}})
     current = event("LOGIN", seq=3, ts=stamp())
     assert compute_feature("f.out_sum_30m", current, store) == 425
+    assert store.by_seq(2)["type"] == "RULES_UPDATE"
     assert [row["type"] for row in store.query(
-        key="account_id", value="A1", types={"TRANSFER", "RULES_UPDATE"}
-    )] == ["TRANSFER", "RULES_UPDATE"]
+        key="account_id", value="A1", types={"TRANSFER"}
+    )] == ["TRANSFER"]
 
 
 def test_all_six_current_inclusive_features_count_current_exactly_once():
