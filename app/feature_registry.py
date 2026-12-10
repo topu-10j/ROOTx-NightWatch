@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .aggregations import MISSING, dotted_get
+from .contracts import Event
 
-Event = dict[str, Any]
 Predicate = Callable[[Event], bool]
 
 
