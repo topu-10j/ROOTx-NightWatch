@@ -39,4 +39,4 @@ jobs:
       - name: Compile application and tests
         run: python -m compileall -q app tests
       - name: Run complete pytest suite
-        run: python -m pytest -q --cov=app --cov-report=term-missing
+        run: python -m pytest -q -m "integration or not integration" --cov=app --cov-report=term-missing
