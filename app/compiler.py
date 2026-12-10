@@ -537,6 +537,16 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
     raise CompilationError(f"Unsupported rule condition syntax: {clause!r}")
 
 
+OFFICIAL_REASONS = {
+    "ACCOUNT_TAKEOVER",
+    "MULE_ACTIVITY",
+    "SOCIAL_ENGINEERING_SCAM",
+    "CARD_TESTING",
+    "DORMANT_REACTIVATION",
+    "NONE",
+}
+
+
 def _compile_disabled_rule(raw_rule: dict, idx: int) -> CompiledRule:
     rule_id = str(raw_rule.get("id") or f"rule_{idx + 1}")
     priority = int(raw_rule.get("priority", idx + 1))
