@@ -374,3 +374,46 @@ def test_member2_validator_and_edge_cases():
             pass
 
     asyncio.run(_run())
+
+
+def test_personal_groups_and_invalid_syntax_errors():
+    from app.contracts import CompilationError
+
+    async def _run():
+        raw_groups = {
+            "version": "1.0",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-ALL-ANY",
+                    "priority": 1,
+                    "enabled": True,
+                    "text": "If event.amount is more than 5000 and either event.rail is RTGS or event.memo contains_any of these, ignoring case: urgent, bonus, then decline it as mule activity, and don't check any further rules.",
+                }
+            ],
+        }
+        compiled = await compile_ruleset(raw_groups)
+        assert len(compiled.rules) == 1
+        assert compiled.rules[0].stop is True
+        assert compiled.rules[0].then["decision"] == "DECLINE"
+        assert compiled.rules[0].then["reason"] == "MULE_ACTIVITY"
+
+        raw_bad = {
+            "version": "1.0",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-NO-OUTCOME",
+                    "priority": 1,
+                    "enabled": True,
+                    "text": "If event.amount is more than 100",
+                }
+            ],
+        }
+        try:
+            await compile_ruleset(raw_bad)
+            assert False, "Expected CompilationError for missing outcome"
+        except CompilationError:
+            pass
+
+    asyncio.run(_run())
