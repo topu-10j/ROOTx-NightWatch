@@ -321,3 +321,56 @@ async def _run_rail_case_or_less_unknown_fact_and_reasons():
     assert compiled.rules[1].when == {"fact": "event.amount", "op": "lte", "value": 10}
     assert compiled.rules[2].when["fact"] == "risk_score"
     assert compiled.rules[2].then["reason"] == "MULE_ACTIVITY"
+
+
+def test_member2_validator_and_edge_cases():
+    from app.ast_validator import validate_ruleset
+    from app.contracts import CompilationError
+
+    async def _run():
+        # 1. Negation ("it is not the case that ...") and "is missing or null"
+        raw_ok = {
+            "version": "1.0",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-NEG-MISS",
+                    "priority": 5,
+                    "enabled": True,
+                    "text": "If it is not the case that event.counterparty.age is missing or null, hold it for the analysts as social engineering scam, and keep checking the rest.",
+                }
+            ],
+        }
+        compiled = await compile_ruleset(raw_ok)
+        assert compiled.rules[0].when == {
+            "not": {"fact": "event.counterparty.age", "op": "is_missing", "value": None}
+        }
+        assert compiled.rules[0].then == {
+            "decision": "HOLD",
+            "reason": "SOCIAL_ENGINEERING_SCAM",
+            "freeze": False,
+        }
+        assert compiled.rules[0].stop is False
+
+        # 2. Invalid AST / operator / decision in ast_validator
+        invalid_ruleset = {
+            "version": "1.0",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-BAD",
+                    "priority": 1,
+                    "enabled": True,
+                    "when": {"fact": "event.amount", "op": "bogus_op", "value": 10},
+                    "then": {"decision": "INVALID_DECISION", "reason": "NONE", "freeze": False},
+                    "stop": False,
+                }
+            ],
+        }
+        try:
+            validate_ruleset(invalid_ruleset)
+            assert False, "Expected CompilationError from validate_ruleset"
+        except CompilationError:
+            pass
+
+    asyncio.run(_run())
