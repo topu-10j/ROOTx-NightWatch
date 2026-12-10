@@ -147,6 +147,17 @@ def _validate_money_event(event: Event) -> tuple[int, str, int]:
     return amount, account_id, seq
 
 
+def _internal_receiver(event: Event, ledger: LedgerState) -> str:
+    """Validate an INTERNAL transfer target before any event-side mutation."""
+    counterparty = event.get("counterparty")
+    if not isinstance(counterparty, dict):
+        raise LedgerError("INTERNAL transfer requires a counterparty object")
+    receiver = counterparty.get("account_id")
+    if not isinstance(receiver, str) or receiver not in ledger.balances:
+        raise LedgerError("INTERNAL transfer receiver must exist in the ledger")
+    return receiver
+
+
 def _money_response(
     decision: str,
     reason_codes: list[str],
@@ -176,6 +187,9 @@ def process_event(event: Event, state: SessionState, decide_rules: DecideRules) 
 
     amount, account_id, seq = _validate_money_event(event)
     ledger: LedgerState = state.ledger
+    internal_receiver = None
+    if event_type == "TRANSFER" and event.get("rail") == "INTERNAL":
+        internal_receiver = _internal_receiver(event, ledger)
 
     if event_type in MONEY_IN:
         credit(ledger, account_id, amount)
@@ -229,29 +243,21 @@ def process_event(event: Event, state: SessionState, decide_rules: DecideRules) 
         ledger.frozen_accounts.add(account_id)
 
     if decision == "APPROVE":
-        if not debit(ledger, account_id, amount):
+        if internal_receiver is not None:
+            if available_balance(ledger, account_id) < amount:
+                raise LedgerError("approved INTERNAL transfer sender balance changed")
+            if not credit(ledger, internal_receiver, amount):
+                raise LedgerError("INTERNAL transfer receiver could not be credited")
+            ledger.balances[account_id] -= amount
+        elif not debit(ledger, account_id, amount):
             raise LedgerError("approved debit could not be applied")
-        if event_type == "TRANSFER" and event.get("rail") == "INTERNAL":
-            counterparty = event.get("counterparty")
-            if isinstance(counterparty, dict):
-                receiver = counterparty.get("account_id")
-                if isinstance(receiver, str):
-                    credit(ledger, receiver, amount)
     elif decision == "HOLD":
         if hold_bucket is None:
             raise LedgerError("HOLD decision has no capacity bucket")
-        counterparty = event.get("counterparty")
-        internal_target = None
-        if event_type == "TRANSFER" and event.get("rail") == "INTERNAL":
-            if not isinstance(counterparty, dict):
-                raise LedgerError("INTERNAL transfer requires a counterparty object")
-            internal_target = counterparty.get("account_id")
-            if not isinstance(internal_target, str):
-                raise LedgerError("INTERNAL transfer counterparty account_id must be a string")
         reserve_hold(
             ledger,
             seq,
-            Hold(account_id=account_id, amount=amount, internal_target=internal_target),
+            Hold(account_id=account_id, amount=amount, internal_target=internal_receiver),
         )
         ledger.hold_usage[hold_bucket] = ledger.hold_usage.get(hold_bucket, 0) + 1
 

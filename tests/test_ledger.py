@@ -279,6 +279,7 @@ def test_internal_hold_legit_credits_receiver_without_double_debit():
 @pytest.mark.parametrize("verdict", ["FRAUD", "LEGIT"])
 def test_repeated_verdicts_have_no_extra_money_effect(verdict):
     state = state_with(500)
+    state.ledger.balances["X1"] = 100
     process_event(money_event(seq=1, kind="TRANSFER", amount=200, rail="INTERNAL", payee="X1"), state, hold)
     for _ in range(2):
         process_event({"seq": 2, "ts": "2026-12-10T10:01:00+06:00", "type": "ANALYST_VERDICT", "ref_seq": 1, "verdict": verdict}, state, approve)
@@ -292,6 +293,8 @@ def test_repeated_verdicts_have_no_extra_money_effect(verdict):
 ])
 def test_verdict_on_non_hold_or_non_money_or_unknown_has_no_money_effect(kind, rail, decision):
     state = state_with(500)
+    if kind == "TRANSFER" and rail == "INTERNAL":
+        state.ledger.balances["X1"] = 100
     event = money_event(seq=1, kind=kind, rail=rail, amount=100)
     response = process_event(event, state, approve if decision == "APPROVE" else lambda _e: RuleResult(
         decision="DECLINE", reason_codes=["CARD_TESTING"], matched_rules=[], freeze=False, facts={}
@@ -446,7 +449,7 @@ def test_seeded_random_conservation_against_independent_oracle():
 
 
 def test_night_zero_replay():
-    fixture = Path(__file__).with_name("fixtures") / "night_0.json"
+    fixture = Path(__file__).parents[1] / "problem_set" / "Night_Watch_Night_0.json"
     night = json.loads(fixture.read_text(encoding="utf-8"))
     start = next(delivery["event"] for delivery in night["deliveries"] if delivery["event"]["type"] == "SESSION_START")
     config = start["config"]

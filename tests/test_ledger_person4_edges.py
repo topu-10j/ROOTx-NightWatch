@@ -1,3 +1,4 @@
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -77,7 +78,7 @@ def test_internal_transfer_verdict_credits_and_releases_by_decision():
     assert available_balance(state_obj.ledger, "X1") == 300
 
 
-def test_receiver_frozen_still_gets_approved_internal_credit_and_unknown_receiver_does_not_crash():
+def test_receiver_frozen_gets_credit_and_unknown_internal_receiver_is_rejected_without_state_change():
     state_obj = state(500, accounts=[
         {"account_id": "A1", "customer_id": "C1", "balance": 500},
         {"account_id": "X1", "customer_id": "C2", "balance": 100},
@@ -86,9 +87,67 @@ def test_receiver_frozen_still_gets_approved_internal_credit_and_unknown_receive
     process_event(money(kind="TRANSFER", amount=200, rail="INTERNAL", payee="X1"), state_obj, approve)
     assert available_balance(state_obj.ledger, "X1") == 300
 
-    response = process_event(money(seq=2, kind="TRANSFER", amount=50, rail="INTERNAL", payee="NO-SUCH-A"), state_obj, approve)
-    assert response["decision"] == "APPROVE"
-    assert available_balance(state_obj.ledger, "A1") == 250
+    before = deepcopy(state_obj)
+    calls = []
+    with pytest.raises(LedgerError):
+        process_event(
+            money(seq=2, kind="TRANSFER", amount=50, rail="INTERNAL", payee="NO-SUCH-A"),
+            state_obj,
+            lambda event: calls.append(event) or approve(event),
+        )
+    assert calls == []
+    assert state_obj.ledger == before.ledger
+    assert state_obj.config == before.config
+    assert state_obj.next_seq == before.next_seq
+    assert state_obj.history.events == before.history.events
+
+
+def test_unknown_internal_receiver_on_hold_path_is_rejected_without_state_change():
+    state_obj = state(500)
+    before = deepcopy(state_obj)
+    calls = []
+    with pytest.raises(LedgerError):
+        process_event(
+            money(seq=1, kind="TRANSFER", amount=100, rail="INTERNAL", payee="NO-SUCH-A"),
+            state_obj,
+            lambda event: calls.append(event) or hold(event),
+        )
+    assert calls == []
+    assert state_obj.ledger == before.ledger
+    assert state_obj.config == before.config
+    assert state_obj.next_seq == before.next_seq
+    assert state_obj.history.events == before.history.events
+
+
+def test_internal_approval_credit_failure_does_not_debit_sender(monkeypatch):
+    state_obj = state(500, accounts=[
+        {"account_id": "A1", "customer_id": "C1", "balance": 500},
+        {"account_id": "X1", "customer_id": "C2", "balance": 100},
+    ])
+    before = deepcopy(state_obj)
+    monkeypatch.setattr("app.pipeline.credit", lambda *_args: False)
+
+    with pytest.raises(LedgerError):
+        process_event(money(seq=1, kind="TRANSFER", amount=200, rail="INTERNAL", payee="X1"), state_obj, approve)
+
+    assert state_obj.ledger == before.ledger
+    assert state_obj.history.events == before.history.events
+
+
+def test_internal_legit_capture_credit_failure_leaves_hold_open(monkeypatch):
+    state_obj = state(500, accounts=[
+        {"account_id": "A1", "customer_id": "C1", "balance": 500},
+        {"account_id": "X1", "customer_id": "C2", "balance": 100},
+    ])
+    process_event(money(seq=1, kind="TRANSFER", amount=200, rail="INTERNAL", payee="X1"), state_obj, hold)
+    before = deepcopy(state_obj)
+    monkeypatch.setattr("app.holds.credit", lambda *_args: False)
+
+    with pytest.raises(LedgerError):
+        process_event(verdict(1, "LEGIT"), state_obj, approve)
+
+    assert state_obj.ledger == before.ledger
+    assert state_obj.history.events == before.history.events
 
 
 def test_repeated_verdicts_are_idempotent_and_cross_verdict_has_no_money_effect():
@@ -175,6 +234,8 @@ def test_capacity_is_not_returned_after_fraud_or_legit_verdict():
 ])
 def test_fraud_marks_transfer_payee_for_stored_decisions(base_decision, rail):
     state_obj = state(500)
+    if base_decision == "APPROVE" and rail == "INTERNAL":
+        state_obj.ledger.balances["PX"] = 100
     if base_decision == "ACCOUNT_FROZEN":
         state_obj.ledger.frozen_accounts.add("A1")
     elif base_decision == "INSUFFICIENT_FUNDS":

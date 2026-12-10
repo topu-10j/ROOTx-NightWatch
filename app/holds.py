@@ -1,4 +1,8 @@
-"""Reservation and resolution boundary owned by Yasin."""
+"""Reservation and resolution boundary owned by Yasin.
+
+ASSUMPTIONS: Resolved holds have no further money effect; the pipeline still
+confirms a transfer payee when a later FRAUD verdict arrives.
+"""
 
 from .contracts import Hold, LedgerState, Verdict
 from .ledger import LedgerError, credit, debit
@@ -34,11 +38,17 @@ def resolve_hold(ledger: LedgerState, ref_seq: int, verdict: Verdict) -> None:
         return
     if hold.account_id not in ledger.balances:
         raise LedgerError("held account is missing from ledger")
+    if not isinstance(hold.amount, int) or isinstance(hold.amount, bool) or hold.amount < 1:
+        raise LedgerError("held amount must be a positive integer")
 
     if verdict == "FRAUD":
-        credit(ledger, hold.account_id, hold.amount)
+        if not credit(ledger, hold.account_id, hold.amount):
+            raise LedgerError("held account could not be credited")
     elif hold.internal_target is not None:
-        credit(ledger, hold.internal_target, hold.amount)
+        if hold.internal_target not in ledger.balances:
+            raise LedgerError("INTERNAL transfer receiver is missing from ledger")
+        if not credit(ledger, hold.internal_target, hold.amount):
+            raise LedgerError("INTERNAL transfer receiver could not be credited")
 
     del ledger.open_holds[ref_seq]
     ledger.verdicts[ref_seq] = verdict
