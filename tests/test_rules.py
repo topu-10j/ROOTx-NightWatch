@@ -231,3 +231,47 @@ def test_compilation_error_and_llm_fallback() -> None:
 
     compiled_fb = asyncio.run(compile_ruleset(bad_raw, llm_fallback=_fallback))
     assert compiled_fb.rules[0].id == "R-ERR"
+
+
+from app.operators import eval_ast
+
+
+def _leaf(fact, op, value=None, **kw):
+    return {"fact": fact, "op": op, "value": value, **kw}
+
+
+def test_int_precision_no_float_coercion():
+    big = 2**53
+    assert eval_ast(_leaf("x", "gt", big), {"x": big + 1})
+    assert not eval_ast(_leaf("x", "eq", big), {"x": big + 1})
+    assert eval_ast(_leaf("x", "neq", big), {"x": big + 1})
+    assert eval_ast(_leaf("x", "lt", big + 1), {"x": big})
+
+
+def test_bool_is_not_int():
+    assert not eval_ast(_leaf("x", "eq", 1), {"x": True})
+    assert not eval_ast(_leaf("x", "gt", 0), {"x": True})
+    assert not eval_ast(_leaf("x", "in", [1]), {"x": True})
+
+
+def test_neq_missing_and_null_do_not_match():
+    assert not eval_ast(_leaf("x", "neq", 5), {})
+    assert not eval_ast(_leaf("x", "neq", 5), {"x": None})
+
+
+def test_exact_strings_vs_contains_any_normalization():
+    nfc, nfd = "\u00e9", "e\u0301"
+    assert not eval_ast(_leaf("s", "eq", nfc), {"s": nfd})
+    assert not eval_ast(_leaf("s", "in", [nfc]), {"s": nfd})
+    assert not eval_ast(_leaf("s", "eq", "abc"), {"s": "ABC"})
+    assert eval_ast({"fact": "s", "op": "contains_any", "values": ["ABC"]}, {"s": "xxabcxx"})
+    assert eval_ast({"fact": "s", "op": "contains_any", "values": [nfc]}, {"s": "caf" + nfd})
+
+
+def test_official_ast_shape():
+    t, f = _leaf("x", "eq", 1), _leaf("x", "eq", 2)
+    facts = {"x": 1}
+    assert eval_ast({"all": [t, t]}, facts)
+    assert not eval_ast({"all": [t, f]}, facts)
+    assert eval_ast({"any": [f, t]}, facts)
+    assert eval_ast({"not": f}, facts)

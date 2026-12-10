@@ -7,12 +7,12 @@ from typing import Any
 from app.contracts import FactValue
 
 
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def _is_number(val: Any) -> bool:
-    return (
-        isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and not (isinstance(val, float) and math.isnan(val))
-    )
+    return _is_int(val) or (isinstance(val, float) and not math.isnan(val))
 
 
 def _strict_eq(a: Any, b: Any) -> bool:
@@ -21,10 +21,8 @@ def _strict_eq(a: Any, b: Any) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a is b
     if _is_number(a) and _is_number(b):
-        return float(a) == float(b)
-    if isinstance(a, str) and isinstance(b, str):
-        return unicodedata.normalize("NFC", a) == unicodedata.normalize("NFC", b)
-    return type(a) is type(b) and a == b
+        return a == b  # Python int/float comparison is exact, no float() coercion
+    return type(a) is type(b) and a == b  # strings: exact, no normalization
 
 
 def _normalize_text(val: str) -> str:
@@ -47,6 +45,13 @@ def _extract_target_value(node: dict[str, Any]) -> Any:
     return node.get("right")
 
 
+def _list_values(node: dict[str, Any]) -> Any:
+    values = node.get("values")
+    if not isinstance(values, list):
+        values = node.get("value", [])
+    return values
+
+
 def eval_leaf(node: dict[str, Any], facts: dict[str, FactValue]) -> bool:
     op = node.get("op")
 
@@ -56,79 +61,61 @@ def eval_leaf(node: dict[str, Any], facts: dict[str, FactValue]) -> bool:
             return False
         return fact_name not in facts or facts[fact_name] is None
 
-    if op in ("eq", "neq", "gt", "gte", "lt", "lte"):
+    if op in ("eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any"):
         fact_name = _extract_fact_name(node)
         if not fact_name or fact_name not in facts or facts[fact_name] is None:
             return False
         lhs = facts[fact_name]
+    else:
+        return False
+
+    if op in ("eq", "neq"):
+        eq = _strict_eq(lhs, _extract_target_value(node))
+        return eq if op == "eq" else not eq
+
+    if op in ("gt", "gte", "lt", "lte"):
         rhs = _extract_target_value(node)
-
-        if op == "eq":
-            return _strict_eq(lhs, rhs)
-        if op == "neq":
-            return not _strict_eq(lhs, rhs)
-
         if not (_is_number(lhs) and _is_number(rhs)):
             return False
-
         if op == "gt":
-            return float(lhs) > float(rhs)
+            return lhs > rhs
         if op == "gte":
-            return float(lhs) >= float(rhs)
+            return lhs >= rhs
         if op == "lt":
-            return float(lhs) < float(rhs)
-        if op == "lte":
-            return float(lhs) <= float(rhs)
+            return lhs < rhs
+        return lhs <= rhs
 
     if op in ("in", "not_in"):
-        fact_name = _extract_fact_name(node)
-        if not fact_name or fact_name not in facts or facts[fact_name] is None:
-            return False
-        lhs = facts[fact_name]
-        values = node.get("values")
-        if not isinstance(values, list):
-            values = node.get("value", [])
+        values = _list_values(node)
         if not isinstance(values, list):
             return False
         matched = any(_strict_eq(lhs, item) for item in values)
         return matched if op == "in" else not matched
 
-    if op == "contains_any":
-        fact_name = _extract_fact_name(node)
-        if not fact_name or fact_name not in facts or facts[fact_name] is None:
-            return False
-        lhs = facts[fact_name]
-        if not isinstance(lhs, str):
-            return False
-        values = node.get("values")
-        if not isinstance(values, list):
-            values = node.get("value", [])
-        if not isinstance(values, list) or not values:
-            return False
-        norm_lhs = _normalize_text(lhs)
-        for item in values:
-            if isinstance(item, str):
-                if _normalize_text(item) in norm_lhs:
-                    return True
+    # contains_any
+    if not isinstance(lhs, str):
         return False
-
-    return False
+    values = _list_values(node)
+    if not isinstance(values, list) or not values:
+        return False
+    norm_lhs = _normalize_text(lhs)
+    return any(
+        isinstance(item, str) and _normalize_text(item) in norm_lhs
+        for item in values
+    )
 
 
 def eval_ast(node: dict[str, Any], facts: dict[str, FactValue]) -> bool:
-    op = node.get("op")
-    if op == "all":
-        clauses = node.get("clauses")
-        if not isinstance(clauses, list):
-            clauses = node.get("all", [])
-        return all(eval_ast(child, facts) for child in clauses)
-    if op == "any":
-        clauses = node.get("clauses")
-        if not isinstance(clauses, list):
-            clauses = node.get("any", [])
-        return any(eval_ast(child, facts) for child in clauses)
-    if op == "not":
-        child = node.get("child") if "child" in node else node.get("not")
+    # Official shapes: {"all": [...]}, {"any": [...]}, {"not": cond}, leaf.
+    # Legacy {"op": "all", "clauses": [...]} is still accepted.
+    if "all" in node or node.get("op") == "all":
+        clauses = node.get("all", node.get("clauses", []))
+        return all(eval_ast(c, facts) for c in clauses)
+    if "any" in node or node.get("op") == "any":
+        clauses = node.get("any", node.get("clauses", []))
+        return any(eval_ast(c, facts) for c in clauses)
+    if "not" in node or node.get("op") == "not":
+        child = node["not"] if "not" in node else node.get("child")
         if child is None:
             return False
         return not eval_ast(child, facts)
