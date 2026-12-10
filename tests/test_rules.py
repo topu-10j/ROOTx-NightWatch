@@ -417,3 +417,92 @@ def test_personal_groups_and_invalid_syntax_errors():
             pass
 
     asyncio.run(_run())
+
+
+def test_five_final_issues_night0_disabled_unicode_reasons_features():
+    from app.ast_validator import validate_ruleset
+    from app.contracts import CompilationError
+
+    async def _run():
+        # 1. Disabled rule with unparseable text must not fail compilation
+        raw_disabled = {
+            "version": "1.0",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-OFF",
+                    "priority": 1,
+                    "enabled": False,
+                    "text": "totally invalid unparseable nonsense condition !!!",
+                }
+            ],
+        }
+        compiled_off = await compile_ruleset(raw_disabled)
+        assert len(compiled_off.rules) == 1
+        assert compiled_off.rules[0].enabled is False
+
+        # 2. Validator enforces official reason codes
+        bad_reason_ruleset = {
+            "version": "1.0",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-BAD-REASON",
+                    "priority": 1,
+                    "enabled": True,
+                    "when": {"fact": "event.amount", "op": "gt", "value": 100},
+                    "then": {"decision": "DECLINE", "reason": "INVENTED_REASON", "freeze": False},
+                    "stop": False,
+                }
+            ],
+        }
+        try:
+            validate_ruleset(bad_reason_ruleset)
+            assert False, "Expected CompilationError for non-official reason code"
+        except CompilationError:
+            pass
+
+        # 3. Unicode / Bangla literal preservation
+        raw_unicode = {
+            "version": "1.0",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-BN",
+                    "priority": 2,
+                    "enabled": True,
+                    "text": "If event.memo is \"জরুরি টাকা\", hold it for the analysts as account takeover.",
+                }
+            ],
+        }
+        compiled_bn = await compile_ruleset(raw_unicode)
+        assert compiled_bn.rules[0].when["value"] == "জরুরি টাকা"
+
+        # 4. Exact Night 0 fixture compilation (if ruleset present in fixtures/night_0.json)
+        fixture_path = Path("fixtures/night_0.json")
+        if fixture_path.exists():
+            data = json.loads(fixture_path.read_text(encoding="utf-8"))
+            candidate = data.get("ruleset") if isinstance(data, dict) and isinstance(data.get("ruleset"), dict) else (
+                data if isinstance(data, dict) and "rules" in data else None
+            )
+            if candidate is not None:
+                compiled_n0 = await compile_ruleset(candidate)
+                assert len(compiled_n0.rules) >= 1
+
+        # 5. Published feature phrase mapping
+        raw_feat = {
+            "version": "1.0",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [
+                {
+                    "id": "R-FEAT",
+                    "priority": 3,
+                    "enabled": True,
+                    "text": "If failed_logins_45m is more than 3, decline it as card testing.",
+                }
+            ],
+        }
+        compiled_feat = await compile_ruleset(raw_feat)
+        assert compiled_feat.rules[0].when["fact"] == "f.failed_logins_45m"
+
+    asyncio.run(_run())

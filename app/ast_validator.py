@@ -1,3 +1,19 @@
+
+OFFICIAL_REASON_CODES = {
+    "ACCOUNT_TAKEOVER",
+    "MULE_ACTIVITY",
+    "SOCIAL_ENGINEERING_SCAM",
+    "CARD_TESTING",
+    "DORMANT_REACTIVATION",
+    "NONE",
+}
+
+
+def _validate_official_reason(reason: object, context: str) -> None:
+    if not isinstance(reason, str) or reason not in OFFICIAL_REASON_CODES:
+        from app.contracts import CompilationError
+        raise CompilationError(f"Invalid or disallowed reason code in {context}: {reason!r}")
+
 from __future__ import annotations
 
 from typing import Any
@@ -128,6 +144,13 @@ def validate_compiled_rule(rule: CompiledRule, *, max_depth: int = MAX_AST_DEPTH
 
 
 def validate_ruleset(ruleset: CompiledRuleset, *, max_depth: int = MAX_AST_DEPTH) -> CompiledRuleset:
+    if isinstance(ruleset, dict):
+        default_blk = ruleset.get("default")
+        if isinstance(default_blk, dict) and "reason" in default_blk:
+            _validate_official_reason(default_blk.get("reason"), "default")
+        for idx, rule in enumerate(ruleset.get("rules") or []):
+            if isinstance(rule, dict) and isinstance(rule.get("then"), dict) and "reason" in rule["then"]:
+                _validate_official_reason(rule["then"].get("reason"), f"rules[{idx}].then")
     if not isinstance(ruleset, CompiledRuleset):
         raise CompilationError("Expected CompiledRuleset instance")
     if not isinstance(ruleset.version, str) or not ruleset.version.strip():

@@ -37,13 +37,73 @@ def _extract_quoted_literals(text: str) -> tuple[str, list[str]]:
 
     def _repl(match: re.Match[str]) -> str:
         val = match.group(1) if match.group(1) is not None else match.group(2)
-        val = val.encode("utf-8").decode("unicode_escape") if "\\" in val else val
         idx = len(literals)
         literals.append(val)
         return f" __QLIT_{idx}__ "
 
     masked = _QUOTE_RE.sub(_repl, text)
     return masked, literals
+
+
+PUBLISHED_FEATURE_ALIASES = {
+    "card 30m": "f.card_30m",
+    "card cnt 5m": "f.card_cnt_5m",
+    "card count 10m": "f.card_count_10m",
+    "card txn 15m": "f.card_txn_15m",
+    "card max 120m": "f.card_max_120m",
+    "card max 30m": "f.card_max_30m",
+    "small card 10m": "f.small_card_10m",
+    "agents 90m": "f.agents_90m",
+    "bills 20m": "f.bills_20m",
+    "cash count 60m": "f.cash_count_60m",
+    "cash max 45m": "f.cash_max_45m",
+    "cashouts 10m": "f.cashouts_10m",
+    "dev big 60m": "f.dev_big_60m",
+    "dev fail 30m": "f.dev_fail_30m",
+    "dev people 60m": "f.dev_people_60m",
+    "devices 60m": "f.devices_60m",
+    "failed 25m": "f.failed_25m",
+    "last memo": "f.last_memo",
+    "last out memo": "f.last_out_memo",
+    "last reset method": "f.last_reset_method",
+    "mins since device change": "f.mins_since_device_change",
+    "mins since fail": "f.mins_since_fail",
+    "mins since login": "f.mins_since_login",
+    "mins since out": "f.mins_since_out",
+    "mins since reset": "f.mins_since_reset",
+    "mins since sim swap": "f.mins_since_sim_swap",
+    "new device": "f.new_device",
+    "cust amt 60m": "f.cust_amt_60m",
+    "out cnt 60m": "f.out_cnt_60m",
+    "out new sum 90m": "f.out_new_sum_90m",
+    "out sum 30m inc": "f.out_sum_30m_inc",
+    "tr max 60m": "f.tr_max_60m",
+    "cp senders 30m": "f.cp_senders_30m",
+    "payers 60m": "f.payers_60m",
+    "senders 15m": "f.senders_15m",
+    "senders to cp 60m": "f.senders_to_cp_60m",
+}
+
+
+def _map_published_feature_phrase(raw_fact: str) -> str:
+    cleaned = re.sub(r"^(?:the\s+)?(?:feature\s+)?", "", raw_fact.strip().lower())
+    cleaned = re.sub(r"[_\s]+", " ", cleaned).strip()
+    if cleaned.startswith("f "):
+        return "f." + cleaned[2:].replace(" ", "_")
+    if cleaned.startswith("f."):
+        return cleaned
+    if cleaned in PUBLISHED_FEATURE_ALIASES:
+        return PUBLISHED_FEATURE_ALIASES[cleaned]
+    for w in (20, 30, 45, 60):
+        if cleaned in (f"failed logins {w}m", f"failed logins in {w} minutes"):
+            return f"f.failed_logins_{w}m"
+    for w in (10, 15, 20, 25, 30):
+        if cleaned in (f"out count {w}m", f"outgoing count {w}m"):
+            return f"f.out_count_{w}m"
+    for w in (15, 30, 60, 90):
+        if cleaned in (f"out sum {w}m", f"outgoing sum {w}m"):
+            return f"f.out_sum_{w}m"
+    return raw_fact.strip()
 
 
 def _restore_literal(token: str, literals: list[str]) -> Any:
@@ -196,7 +256,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     if m_card:
         cnt, win = int(m_card.group(1)), int(m_card.group(2))
         fact = "f.card_cnt_5m" if win == 5 else f"f.card_count_{win}m"
-        return {"fact": fact, "op": "gte", "value": cnt}
+        return {"fact": _map_published_feature_phrase(fact), "op": "gte", "value": cnt}
 
     # "it is sent by RTGS" / "sent by ATAS"
     m_rail = re.match(r"^(?:it\s+is\s+)?sent\s+by\s+(.+)$", s, flags=re.IGNORECASE)
@@ -279,7 +339,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
             "payee age": "event.counterparty.age",
         }
         fact_name = fact_map.get(phrase, phrase.replace(" ", "_"))
-        return {"fact": fact_name, "op": "is_missing", "value": None}
+        return {"fact": _map_published_feature_phrase(fact_name), "op": "is_missing", "value": None}
 
     # "the customer's SIM was swapped <N> minutes ago or less"
     m_sim = re.match(
@@ -420,20 +480,20 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
     if m_contains:
         fact_name = m_contains.group(1)
         items = _parse_list_items(m_contains.group(2), literals)
-        return {"fact": fact_name, "op": "contains_any", "value": items}
+        return {"fact": _map_published_feature_phrase(fact_name), "op": "contains_any", "value": items}
 
     # in / not_in list
     m_in = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+one\s+of|in)\s+(.+)$", low)
     if m_in:
         fact_name = m_in.group(1)
         items = _parse_list_items(m_in.group(2), literals)
-        return {"fact": fact_name, "op": "in", "value": items}
+        return {"fact": _map_published_feature_phrase(fact_name), "op": "in", "value": items}
 
     m_not_in = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+none\s+of|not[_\s]+in)\s+(.+)$", low)
     if m_not_in:
         fact_name = m_not_in.group(1)
         items = _parse_list_items(m_not_in.group(2), literals)
-        return {"fact": fact_name, "op": "not_in", "value": items}
+        return {"fact": _map_published_feature_phrase(fact_name), "op": "not_in", "value": items}
 
     # Symbolic & word comparison operators
     op_patterns: list[tuple[str, str]] = [
@@ -450,7 +510,7 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
             fact_name = m_cmp.group(1)
             rhs = _restore_literal(m_cmp.group(2), literals)
             return {
-                "fact": fact_name,
+                "fact": _map_published_feature_phrase(fact_name),
                 "op": op_name,
                 "value": rhs,
             }
@@ -463,18 +523,40 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
         fact_slug = re.sub(r"[^a-z0-9_.]+", "_", m_nat_cmp.group(1).strip()).strip("_")
         pred = m_nat_cmp.group(2)
         op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
-        return {"fact": fact_slug, "op": op, "value": _restore_literal(m_nat_cmp.group(3), literals)}
+        return {"fact": _map_published_feature_phrase(fact_slug), "op": op, "value": _restore_literal(m_nat_cmp.group(3), literals)}
 
     m_nat_bound = re.match(r"^(?:the\s+)?(.+?)\s+is\s+(.+?)\s+or[ _](more|less)$", low)
     if m_nat_bound:
         fact_slug = re.sub(r"[^a-z0-9_.]+", "_", m_nat_bound.group(1).strip()).strip("_")
         return {
-            "fact": fact_slug,
+            "fact": _map_published_feature_phrase(fact_slug),
             "op": "gte" if m_nat_bound.group(3) == "more" else "lte",
             "value": _restore_literal(m_nat_bound.group(2), literals),
         }
 
     raise CompilationError(f"Unsupported rule condition syntax: {clause!r}")
+
+
+def _compile_disabled_rule(raw_rule: dict, idx: int) -> CompiledRule:
+    rule_id = str(raw_rule.get("id") or f"rule_{idx + 1}")
+    priority = int(raw_rule.get("priority", idx + 1))
+    raw_then = raw_rule.get("then") if isinstance(raw_rule.get("then"), dict) else {}
+    reason = str(raw_then.get("reason") or "NONE").upper()
+    if reason not in OFFICIAL_REASONS:
+        reason = "NONE"
+    decision = str(raw_then.get("decision") or "APPROVE").upper()
+    if decision not in ("DECLINE", "HOLD", "APPROVE"):
+        decision = "APPROVE"
+    freeze = bool(raw_then.get("freeze", False))
+    stop = bool(raw_rule.get("stop", False))
+    return CompiledRule(
+        id=rule_id,
+        priority=priority,
+        enabled=False,
+        when={"all": []},
+        then={"decision": decision, "reason": reason, "freeze": freeze},
+        stop=stop,
+    )
 
 
 def _compile_single_rule(raw_rule: Any, index: int) -> CompiledRule:
@@ -573,7 +655,10 @@ async def compile_ruleset(
         return _CACHE[cache_key]
 
     try:
-        compiled_rules = [_compile_single_rule(r, idx) for idx, r in enumerate(raw_rules)]
+        compiled_rules = [
+            _compile_disabled_rule(r, idx) if r.get("enabled") is False else _compile_single_rule(r, idx)
+            for idx, r in enumerate(raw_rules)
+        ]
         ruleset = CompiledRuleset(
             version=version.strip(),
             default=dict(default),
