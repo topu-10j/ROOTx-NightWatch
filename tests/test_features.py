@@ -337,3 +337,167 @@ def test_unsupported_aggregate_fails_loudly():
 def test_invalid_timestamp_is_rejected():
     with pytest.raises(ValueError):
         parse_timestamp("not-a-timestamp")
+
+
+# Independent transcription of the official Rule Language §2 feature table
+# (Night_Watch_Rule_Language.pdf, printed pages 11–15).
+OFFICIAL_FEATURE_CONTRACTS = {
+    # key: (event types, grouping path, window minutes, aggregate, value path, include current)
+    "f.agents_90m": ({"MFS_CASHOUT"}, "account_id", 90, "distinct", "agent_id", True),
+    "f.bills_20m": ({"BILL_PAY"}, "account_id", 20, "count", None, False),
+    "f.card_30m": ({"CARD_TXN"}, "card_id", 30, "count", None, False),
+    "f.card_cnt_5m": ({"CARD_TXN"}, "card_id", 5, "count", None, False),
+    "f.card_count_10m": ({"CARD_TXN"}, "card_id", 10, "count", None, False),
+    "f.card_max_120m": ({"CARD_TXN"}, "card_id", 120, "max", "amount", True),
+    "f.card_max_30m": ({"CARD_TXN"}, "card_id", 30, "max", "amount", False),
+    "f.card_txn_15m": ({"CARD_TXN"}, "card_id", 15, "count", None, False),
+    "f.cash_count_60m": ({"MFS_CASHOUT"}, "customer.id", 60, "count", None, False),
+    "f.cash_max_45m": ({"MFS_CASHOUT"}, "account_id", 45, "max", "amount", False),
+    "f.cashouts_10m": ({"MFS_CASHOUT"}, "account_id", 10, "count", None, False),
+    "f.cp_senders_30m": ({"TRANSFER"}, "counterparty.account_id", 30, "distinct", "account_id", True),
+    "f.cust_amt_60m": ({"TRANSFER", "LOGIN"}, "customer.id", 60, "sum", "amount", False),
+    "f.dev_big_60m": ({"TRANSFER", "MFS_CASHOUT"}, "device_id", 60, "count", None, False),
+    "f.dev_fail_30m": ({"LOGIN"}, "device_id", 30, "count", None, False),
+    "f.dev_people_60m": ({"LOGIN", "TRANSFER"}, "device_id", 60, "distinct", "customer.id", False),
+    "f.devices_60m": ({"LOGIN"}, "customer.id", 60, "distinct", "device_id", False),
+    "f.failed_25m": ({"LOGIN"}, "customer.id", 25, "count", None, False),
+    "f.failed_logins_20m": ({"LOGIN"}, "customer.id", 20, "count", None, False),
+    "f.failed_logins_30m": ({"LOGIN"}, "customer.id", 30, "count", None, False),
+    "f.failed_logins_45m": ({"LOGIN"}, "customer.id", 45, "count", None, False),
+    "f.failed_logins_60m": ({"LOGIN"}, "customer.id", 60, "count", None, False),
+    "f.last_memo": ({"TRANSFER"}, "account_id", None, "latest", "memo", False),
+    "f.last_out_memo": ({"TRANSFER", "MFS_CASHOUT"}, "account_id", None, "latest", "memo", False),
+    "f.last_reset_method": ({"PASSWORD_RESET"}, "customer.id", None, "latest", "method", False),
+    "f.mins_since_device_change": ({"DEVICE_CHANGE"}, "customer.id", None, "minutes_since", None, False),
+    "f.mins_since_fail": ({"LOGIN"}, "customer.id", None, "minutes_since", None, False),
+    "f.mins_since_login": ({"LOGIN"}, "customer.id", None, "minutes_since", None, False),
+    "f.mins_since_out": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", None, "minutes_since", None, False),
+    "f.mins_since_reset": ({"PASSWORD_RESET"}, "customer.id", None, "minutes_since", None, False),
+    "f.mins_since_sim_swap": ({"SIM_SWAP"}, "customer.id", None, "minutes_since", None, False),
+    "f.new_device": ({"DEVICE_CHANGE"}, "customer.id", None, "latest", "new_device_id", False),
+    "f.out_cnt_60m": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 60, "count", None, False),
+    "f.out_count_10m": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 10, "count", None, False),
+    "f.out_count_15m": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 15, "count", None, False),
+    "f.out_count_20m": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 20, "count", None, False),
+    "f.out_count_25m": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 25, "count", None, False),
+    "f.out_count_30m": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 30, "count", None, False),
+    "f.out_new_sum_90m": ({"TRANSFER"}, "account_id", 90, "sum", "amount", False),
+    "f.out_sum_30m_inc": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 30, "sum", "amount", True),
+    "f.out_sum_15m": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 15, "sum", "amount", False),
+    "f.out_sum_30m": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 30, "sum", "amount", False),
+    "f.out_sum_60m": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 60, "sum", "amount", False),
+    "f.out_sum_90m": ({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"}, "account_id", 90, "sum", "amount", False),
+    "f.payers_60m": ({"TRANSFER"}, "counterparty.account_id", 60, "distinct", "account_id", False),
+    "f.senders_15m": ({"TRANSFER"}, "counterparty.account_id", 15, "distinct", "account_id", True),
+    "f.senders_to_cp_60m": ({"TRANSFER"}, "counterparty.account_id", 60, "distinct", "account_id", True),
+    "f.small_card_10m": ({"CARD_TXN"}, "card_id", 10, "count", None, False),
+    "f.tr_max_60m": ({"TRANSFER"}, "account_id", 60, "max", "amount", False),
+}
+
+
+def test_registry_matches_independent_official_feature_contract_table():
+    assert set(FEATURES) == set(OFFICIAL_FEATURE_CONTRACTS)
+    for name, expected in OFFICIAL_FEATURE_CONTRACTS.items():
+        spec = FEATURES[name]
+        actual = (
+            set(spec.event_types), spec.key, spec.window_minutes, spec.aggregate,
+            spec.value_path, spec.include_current,
+        )
+        assert actual == expected, f"Official contract mismatch for {name}: {actual!r}"
+
+
+def test_every_feature_executes_one_matching_historical_event():
+    """Exercise all 49 registry entries, not only the common feature families."""
+    for name, spec in FEATURES.items():
+        kind = sorted(spec.event_types)[0]
+        row = event(kind, seq=1, ts=stamp(-4), amount=17, agent_id="AG-1",
+                    memo="historical memo", method="SMS_OTP", new_device_id="D-NEW",
+                    success=False, counterparty={"account_id": "P1", "first_seen": None})
+        if name == "f.dev_big_60m":
+            row["amount"] = 10000
+        if name == "f.small_card_10m":
+            row["amount"] = 100
+        if name == "f.mins_since_login":
+            row["success"] = True
+        current = event("SESSION_END", ts=stamp(), amount=999)
+        actual = compute_feature(name, current, FakeHistory([row]))
+        if spec.aggregate == "count":
+            expected = 1
+        elif spec.aggregate == "sum":
+            expected = row["amount"]
+        elif spec.aggregate == "max":
+            expected = row["amount"]
+        elif spec.aggregate == "distinct":
+            expected = 1
+        elif spec.aggregate == "latest":
+            expected = row.get(spec.value_path)
+        elif spec.aggregate == "minutes_since":
+            expected = 4
+        else:
+            raise AssertionError(f"Unsupported aggregate: {spec.aggregate}")
+        assert actual == expected, f"Historical computation failed for {name}: {actual!r} != {expected!r}"
+
+
+def test_every_feature_uses_the_official_grouping_value_from_current_event():
+    for name, spec in FEATURES.items():
+        current = event("SESSION_END")
+        current_group = dotted_get(current, spec.key)
+        wrong_group_row = event(sorted(spec.event_types)[0], seq=1, ts=stamp(-1))
+        if "." in spec.key:
+            parent, child = spec.key.split(".", 1)
+            wrong_group_row[parent] = dict(wrong_group_row.get(parent, {}), **{child: "OTHER-GROUP"})
+        else:
+            wrong_group_row[spec.key] = "OTHER-GROUP"
+        assert current_group is not MISSING
+        result = compute_feature(name, current, FakeHistory([wrong_group_row]))
+        assert result == spec.empty_result, f"Wrong-group event leaked into {name}"
+
+
+def test_every_bounded_feature_includes_left_edge_and_excludes_one_second_before():
+    for name, spec in FEATURES.items():
+        if spec.window_minutes is None:
+            continue
+        current = event("SESSION_END", ts=stamp())
+        current_group = dotted_get(current, spec.key)
+        at_edge = event(sorted(spec.event_types)[0], seq=1,
+                        ts=stamp(-spec.window_minutes), amount=250,
+                        success=False, agent_id="AG-EDGE",
+                        counterparty={"account_id": "P1", "first_seen": None})
+        outside = event(sorted(spec.event_types)[0], seq=2,
+                        ts=stamp(-spec.window_minutes, -1), amount=900,
+                        success=False, agent_id="AG-OUTSIDE",
+                        counterparty={"account_id": "P1", "first_seen": None})
+        if spec.key == "customer.id":
+            at_edge["customer"]["id"] = current_group
+            outside["customer"]["id"] = current_group
+        elif spec.key == "counterparty.account_id":
+            at_edge["counterparty"]["account_id"] = current_group
+            outside["counterparty"]["account_id"] = current_group
+        else:
+            at_edge[spec.key] = current_group
+            outside[spec.key] = current_group
+        if name == "f.dev_big_60m":
+            at_edge["amount"] = outside["amount"] = 10000
+        if name == "f.small_card_10m":
+            at_edge["amount"] = outside["amount"] = 100
+        result = compute_feature(name, current, FakeHistory([at_edge, outside]))
+        if spec.aggregate == "count":
+            expected = 1
+        elif spec.aggregate in {"sum", "max"}:
+            expected = at_edge["amount"]
+        elif spec.aggregate == "distinct":
+            expected = 1
+        else:
+            raise AssertionError(f"Unexpected bounded aggregate for {name}: {spec.aggregate}")
+        assert result == expected, f"Boundary mismatch for {name}: {result!r} != {expected!r}"
+
+
+def test_every_feature_returns_missing_when_its_current_group_key_is_missing():
+    for name, spec in FEATURES.items():
+        current = event("SESSION_END")
+        if "." in spec.key:
+            parent, child = spec.key.split(".", 1)
+            current[parent].pop(child, None)
+        else:
+            current.pop(spec.key, None)
+        assert compute_feature(name, current, FakeHistory()) is None, name
