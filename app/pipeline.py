@@ -1,5 +1,6 @@
 """Money-event and verdict pipeline for the banking ledger."""
 
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from app.ledger import LedgerState, available_balance, credit, debit
@@ -18,15 +19,17 @@ def _rule_value(result, name: str, default):
 
 def _dhaka_bucket(timestamp: str) -> tuple:
     """Extract the event's own Dhaka date and hour from ISO timestamp."""
-    if not isinstance(timestamp, str) or "T" not in timestamp:
+    if not isinstance(timestamp, str):
         return ("", -1)
-    date_part, clock = timestamp.split("T", 1)
-    hour_text = clock.split(":", 1)[0]
     try:
-        hour = int(hour_text)
-    except (TypeError, ValueError):
+        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone(timedelta(hours=6)))
+        dhaka = parsed.astimezone(timezone(timedelta(hours=6)))
+        return (dhaka.strftime("%Y-%m-%d"), dhaka.hour)
+    except (TypeError, ValueError, OverflowError):
         hour = -1
-    return (date_part, hour)
+    return ("", hour)
 
 
 def _ack() -> dict:

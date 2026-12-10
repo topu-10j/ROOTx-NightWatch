@@ -49,6 +49,8 @@ def credit(ledger: LedgerState, account_id: str, amount: int) -> bool:
     """Credit an existing account and return whether it changed state."""
     if account_id not in ledger.balances:
         return False
+    if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+        return False
     ledger.balances[account_id] += amount
     return True
 
@@ -56,6 +58,8 @@ def credit(ledger: LedgerState, account_id: str, amount: int) -> bool:
 def debit(ledger: LedgerState, account_id: str, amount: int) -> bool:
     """Debit an existing account without allowing a negative balance."""
     if account_id not in ledger.balances:
+        return False
+    if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
         return False
     if ledger.balances[account_id] < amount:
         return False
