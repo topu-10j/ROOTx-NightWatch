@@ -506,3 +506,41 @@ def test_five_final_issues_night0_disabled_unicode_reasons_features():
         assert compiled_feat.rules[0].when["fact"] == "f.failed_logins_45m"
 
     asyncio.run(_run())
+
+
+def test_night0_exact_ast_hold_account_takeover_and_frozen_condition():
+    import asyncio
+    import json
+    from pathlib import Path
+    from types import MappingProxyType
+    from app.ast_validator import validate_condition
+
+    cond = validate_condition({"fact": "f.failed_logins_30m", "op": "gte", "value": 3})
+    assert isinstance(cond, MappingProxyType)
+    assert cond["fact"] == "f.failed_logins_30m"
+
+    async def _run():
+        fixture_path = Path("fixtures/night_0.json")
+        data = json.loads(fixture_path.read_text(encoding="utf-8"))
+        deliveries = data["deliveries"]
+        start_ev = next(d for d in deliveries if d.get("type") == "SESSION_START")
+        update_ev = next(d for d in deliveries if d.get("type") == "RULES_UPDATE")
+        start_cfg = start_ev.get("config") or start_ev.get("payload", {}).get("config") or {}
+        all_raw_rules = list(start_cfg.get("rules", [])) + list(
+            update_ev.get("rules") or update_ev.get("payload", {}).get("rules") or []
+        )
+        compiled = await compile_ruleset({
+            "version": data.get("version", "1.0"),
+            "default": start_cfg.get("default", {"decision": "APPROVE", "reason": "NONE"}),
+            "rules": all_raw_rules,
+        })
+        assert len(compiled.rules) >= 1
+        matched_hold_ato = [
+            r for r in compiled.rules
+            if r.enabled and r.then.get("decision") == "HOLD" and r.then.get("reason") == "ACCOUNT_TAKEOVER"
+        ]
+        assert len(matched_hold_ato) >= 1
+        for r in compiled.rules:
+            assert isinstance(r.when, dict)
+
+    asyncio.run(_run())

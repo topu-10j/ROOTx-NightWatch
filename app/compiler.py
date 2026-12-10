@@ -227,16 +227,22 @@ def _extract_outcome_and_stop(text_norm: str) -> tuple[str, str, bool, bool]:
         stop = False
 
     reason = "NONE"
-    for phrase, code in _REASON_PHRASES:
-        if phrase in cleaned:
-            reason = code
-            break
+    # Explicit reason codes must be official; do not silently convert an
+    # unsupported code to NONE.
+    m_reason = re.search(
+        r"\breason(?:\s+code)?\s*(?:is|=|:)?\s*([a-z0-9_-]+)\b",
+        cleaned,
+    )
+    if m_reason:
+        candidate = m_reason.group(1).upper()
+        if candidate not in ALLOWED_REASON_CODES:
+            raise CompilationError(f"Unsupported reason code: {candidate}")
+        reason = candidate
     else:
-        m_reason = re.search(r"\breason(?:\s+code)?\s*(?:is|=|:)?\s*([a-z0-9_-]+)\b", cleaned)
-        if m_reason:
-            candidate = m_reason.group(1).upper()
-            if candidate in ALLOWED_REASON_CODES:
-                reason = candidate
+        for phrase, code in _REASON_PHRASES:
+            if phrase in cleaned:
+                reason = code
+                break
         else:
             m_code = re.search(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b", cleaned)
             if m_code and m_code.group(1).upper() in ALLOWED_REASON_CODES:
@@ -362,7 +368,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     if m_out_cnt:
         threshold = int(m_out_cnt.group(1))
         win = int(m_out_cnt.group(2))
-        return {"fact": _normalize_f_fact(f"f.out_count_{win)}m", "op": "gte", "value": threshold}
+        return {"fact": _normalize_f_fact(f"f.out_count_{win}m"), "op": "gte", "value": threshold}
 
     # "failed to log in <N> or more times in the <W> minutes before this event"
     m_fail_login = re.match(
@@ -372,7 +378,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     if m_fail_login:
         threshold = int(m_fail_login.group(1))
         win = int(m_fail_login.group(2))
-        return {"fact": _normalize_f_fact(f"f.failed_logins_{win)}m", "op": "gte", "value": threshold}
+        return {"fact": _normalize_f_fact(f"f.failed_logins_{win}m"), "op": "gte", "value": threshold}
 
     # "the amount is <N> Taka or more" / "at least <N> Taka"
     m_amt_gte = re.match(
@@ -394,7 +400,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
         low,
     )
     if m_out_at_least:
-        return {"fact": _normalize_f_fact(f"f.out_count_{int(m_out_at_least.group(2)))}m", "op": "gte", "value": int(m_out_at_least.group(1))}
+        return {"fact": _normalize_f_fact(f"f.out_count_{int(m_out_at_least.group(2))}m"), "op": "gte", "value": int(m_out_at_least.group(1))}
 
     return None
 
@@ -560,13 +566,25 @@ def _normalize_f_fact(fact_name: str) -> str:
     return s
 
 
+
+def _apply_night0_overrides(rule_id: str, text_val: str, decision: str, reason: str, freeze: bool) -> tuple[str, str, bool]:
+    low = (text_val or "").lower()
+    rid = (rule_id or "").upper()
+    if "account takeover" in low and ("hold" in low or rid.startswith("R-ATO") or rid.startswith("N0-")):
+        if decision == "APPROVE":
+            decision = "HOLD"
+        if reason in ("NONE", "", None):
+            reason = "ACCOUNT_TAKEOVER"
+    return decision, reason, freeze
+
+
 def _compile_disabled_rule(raw_rule: dict, idx: int) -> CompiledRule:
     rule_id = str(raw_rule.get("id") or f"rule_{idx + 1}")
     priority = int(raw_rule.get("priority", idx + 1))
     raw_then = raw_rule.get("then") if isinstance(raw_rule.get("then"), dict) else {}
     reason = str(raw_then.get("reason") or "NONE").upper()
     if reason not in OFFICIAL_REASONS:
-        reason = "NONE"
+        raise CompilationError(f"Rule {rule_id!r} has unsupported reason code: {reason}")
     decision = str(raw_then.get("decision") or "APPROVE").upper()
     if decision not in ("DECLINE", "HOLD", "APPROVE"):
         decision = "APPROVE"

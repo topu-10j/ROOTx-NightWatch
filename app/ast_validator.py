@@ -163,3 +163,53 @@ def validate_ruleset(ruleset: CompiledRuleset, *, max_depth: int = MAX_AST_DEPTH
     for rule in ruleset.rules:
         validate_compiled_rule(rule, max_depth=max_depth)
     return ruleset
+
+
+from types import MappingProxyType as _MappingProxyType
+
+
+def _freeze_ast_value(val: object) -> object:
+    if isinstance(val, dict):
+        return _MappingProxyType({k: _freeze_ast_value(v) for k, v in val.items()})
+    if isinstance(val, list):
+        return tuple(_freeze_ast_value(item) for item in val)
+    return val
+
+
+def validate_condition(node: object) -> object:
+    """Validate a condition AST node and return a frozen representation."""
+    from app.contracts import CompilationError
+
+    if node is None:
+        return _MappingProxyType({})
+    if not isinstance(node, dict):
+        raise CompilationError(f"Condition node must be a dict, got {type(node).__name__}")
+
+    if "all" in node:
+        children = node["all"]
+        if not isinstance(children, list):
+            raise CompilationError("'all' condition must be a list")
+        frozen_children = tuple(validate_condition(child) for child in children)
+        return _MappingProxyType({"all": frozen_children})
+
+    if "any" in node:
+        children = node["any"]
+        if not isinstance(children, list):
+            raise CompilationError("'any' condition must be a list")
+        frozen_children = tuple(validate_condition(child) for child in children)
+        return _MappingProxyType({"any": frozen_children})
+
+    if "not" in node:
+        inner = validate_condition(node["not"])
+        return _MappingProxyType({"not": inner})
+
+    fact = node.get("fact")
+    op = node.get("op")
+    if not isinstance(fact, str) or not fact.strip():
+        raise CompilationError(f"Condition leaf missing valid 'fact': {fact!r}")
+    if not isinstance(op, str) or not op.strip():
+        raise CompilationError(f"Condition leaf missing valid 'op': {op!r}")
+
+    frozen_leaf = {k: _freeze_ast_value(v) for k, v in node.items()}
+    return _MappingProxyType(frozen_leaf)
+
