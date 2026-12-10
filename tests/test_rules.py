@@ -281,3 +281,37 @@ def test_validator_accepts_official_group_shapes():
     from app.ast_validator import validate_ast_node
     leaf = _leaf("x", "eq", 1)
     validate_ast_node({"all": [leaf, {"any": [leaf]}, {"not": leaf}]})
+
+
+@pytest.mark.asyncio
+async def test_rail_case_or_less_unknown_fact_and_reasons():
+    raw = {
+        "version": "1.0",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-RAIL",
+                "priority": 1,
+                "enabled": True,
+                "text": "If it is sent by RTGS, decline it with no fraud reason.",
+            },
+            {
+                "id": "R-LESS",
+                "priority": 2,
+                "enabled": True,
+                "text": "If the amount is 10 Taka or less, approve it, and keep checking the rest.",
+            },
+            {
+                "id": "R-UNKNOWN",
+                "priority": 3,
+                "enabled": True,
+                "text": "If the risk score is more than 80, hold it for the analysts as mule activity.",
+            },
+        ],
+    }
+    compiled = await compile_ruleset(raw)
+    assert compiled.rules[0].when == {"fact": "event.rail", "op": "eq", "value": "RTGS"}
+    assert compiled.rules[0].then["reason"] == "NONE"
+    assert compiled.rules[1].when == {"fact": "event.amount", "op": "lte", "value": 10}
+    assert compiled.rules[2].when["fact"] == "risk_score"
+    assert compiled.rules[2].then["reason"] == "MULE_ACTIVITY"

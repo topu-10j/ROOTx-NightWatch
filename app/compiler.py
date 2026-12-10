@@ -134,6 +134,16 @@ def _strip_outer_parens(expr: str) -> str:
     return s
 
 
+ALLOWED_REASON_CODES = {
+    "ACCOUNT_TAKEOVER",
+    "MULE_ACTIVITY",
+    "SOCIAL_ENGINEERING_SCAM",
+    "CARD_TESTING",
+    "DORMANT_REACTIVATION",
+    "NONE",
+}
+
+
 def _extract_outcome_and_stop(text_norm: str) -> tuple[str, str, bool, bool]:
     cleaned = re.sub(r"\b\d+\s*m\b", " ", text_norm)
 
@@ -155,7 +165,7 @@ def _extract_outcome_and_stop(text_norm: str) -> tuple[str, str, bool, bool]:
     else:
         stop = False
 
-    reason = f"RULE_{decision}"
+    reason = "NONE"
     for phrase, code in _REASON_PHRASES:
         if phrase in cleaned:
             reason = code
@@ -163,10 +173,12 @@ def _extract_outcome_and_stop(text_norm: str) -> tuple[str, str, bool, bool]:
     else:
         m_reason = re.search(r"\breason(?:\s+code)?\s*(?:is|=|:)?\s*([a-z0-9_-]+)\b", cleaned)
         if m_reason:
-            reason = m_reason.group(1).upper()
+            candidate = m_reason.group(1).upper()
+            if candidate in ALLOWED_REASON_CODES:
+                reason = candidate
         else:
             m_code = re.search(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b", cleaned)
-            if m_code and m_code.group(1).upper() not in ("DECLINE", "HOLD", "APPROVE", "FREEZE"):
+            if m_code and m_code.group(1).upper() in ALLOWED_REASON_CODES:
                 reason = m_code.group(1).upper()
 
     return decision, reason, freeze, stop
@@ -186,10 +198,13 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
         fact = "f.card_cnt_5m" if win == 5 else f"f.card_count_{win}m"
         return {"fact": fact, "op": "gte", "value": cnt}
 
-    # "it is sent by ATAS" / "sent by ATAS"
-    m_rail = re.match(r"^(?:it\s+is\s+)?sent\s+by\s+(.+)$", low)
+    # "it is sent by RTGS" / "sent by ATAS" (preserve exact case from original clause s)
+    m_rail = re.match(r"^(?:it\s+is\s+)?sent\s+by\s+(.+)$", s, flags=re.IGNORECASE)
     if m_rail:
-        val = _restore_literal(m_rail.group(1), literals)
+        raw_rail = m_rail.group(1).strip()
+        val = _restore_literal(raw_rail, literals)
+        if isinstance(val, str) and not re.search(r"__qlit_\d+__", raw_rail, flags=re.IGNORECASE):
+            val = raw_rail.upper() if raw_rail.isalpha() and raw_rail.isupper() else raw_rail
         return {"fact": "event.rail", "op": "eq", "value": val}
 
     # "the customer segment is one of these: ..."
@@ -215,7 +230,16 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
         op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
         return {"fact": "account.balance", "op": op, "value": _restore_literal(m_bal.group(2), literals)}
 
-    # "the amount is <pred> <val>" or "<val> or more / or less"
+    # "the amount is <val> or more / or less" (with optional units like Taka / minutes)
+    m_amt_bound = re.match(
+        r"^(?:the\s+)?amount\s+is\s+(.+?)\s+or_(more|less)$",
+        low,
+    )
+    if m_amt_bound:
+        op = "gte" if m_amt_bound.group(2) == "more" else "lte"
+        return {"fact": "event.amount", "op": op, "value": _restore_literal(m_amt_bound.group(1), literals)}
+
+    # "the amount is <pred> <val>"
     m_amt_cmp = re.match(
         r"^(?:the\s+)?amount\s+is\s+(more\s+than|greater\s+than|less\s+than|at\s+least|no\s+more\s+than|at\s+most)\s+(.+)$",
         low,
@@ -224,14 +248,6 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
         pred = m_amt_cmp.group(1)
         op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
         return {"fact": "event.amount", "op": op, "value": _restore_literal(m_amt_cmp.group(2), literals)}
-
-    m_amt_bound = re.match(
-        r"^(?:the\s+)?amount\s+is\s+(.+?)\s+or_(more|less)$",
-        low,
-    )
-    if m_amt_bound:
-        op = "gte" if m_amt_bound.group(2) == "more" else "lte"
-        return {"fact": "event.amount", "op": op, "value": _restore_literal(m_amt_bound.group(1), literals)}
 
     # "the hour in dhaka is at least / more than / less than <N>"
     m_hr = re.match(
@@ -438,6 +454,25 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
                 "op": op_name,
                 "value": rhs,
             }
+
+    m_nat_cmp = re.match(
+        r"^(?:the\s+)?(.+?)\s+is\s+(more\s+than|greater\s+than|less\s+than|at\s+least|no\s+more\s+than|at\s+most)\s+(.+)$",
+        low,
+    )
+    if m_nat_cmp:
+        fact_slug = re.sub(r"[^a-z0-9_.]+", "_", m_nat_cmp.group(1).strip()).strip("_")
+        pred = m_nat_cmp.group(2)
+        op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
+        return {"fact": fact_slug, "op": op, "value": _restore_literal(m_nat_cmp.group(3), literals)}
+
+    m_nat_bound = re.match(r"^(?:the\s+)?(.+?)\s+is\s+(.+?)\s+or_(more|less)$", low)
+    if m_nat_bound:
+        fact_slug = re.sub(r"[^a-z0-9_.]+", "_", m_nat_bound.group(1).strip()).strip("_")
+        return {
+            "fact": fact_slug,
+            "op": "gte" if m_nat_bound.group(3) == "more" else "lte",
+            "value": _restore_literal(m_nat_bound.group(2), literals),
+        }
 
     raise CompilationError(f"Unsupported rule condition syntax: {clause!r}")
 
