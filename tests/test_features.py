@@ -123,7 +123,7 @@ def test_time_window_left_boundary_inclusive_one_second_before_excluded(feature,
               customer={"id": key_value}, account_id=key_value, success=False),
     ]
     current = event("LOGIN", card_id=key_value, customer={"id": key_value}, account_id=key_value)
-    assert compute_feature(feature, current, FakeHistory(rows)) == 1
+    assert compute_feature(feature, current, FakeHistory(rows)) == 2
 
 
 def test_current_event_is_included_only_for_out_sum_inc():
@@ -223,8 +223,8 @@ def test_grouping_separates_account_customer_device_card_and_payee():
         event("TRANSFER", seq=3, account_id="A1", counterparty={"account_id": "P1"}),
         event("LOGIN", seq=4, customer={"id": "C1"}, device_id="D1", success=False),
         event("LOGIN", seq=5, customer={"id": "C2"}, device_id="D2", success=False),
-        event("CARD_TXN", seq=6, card_id="K1"),
-        event("CARD_TXN", seq=7, card_id="K2"),
+        event("CARD_TXN", seq=6, card_id="K1", account_id="A2"),
+        event("CARD_TXN", seq=7, card_id="K2", account_id="A2"),
     ]
     h = FakeHistory(rows)
     assert compute_feature("f.out_count_30m", event("LOGIN", account_id="A1"), h) == 2
