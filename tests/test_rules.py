@@ -1,4 +1,7 @@
 from __future__ import annotations
+import pytest
+from pathlib import Path
+import json
 
 import asyncio
 
@@ -283,8 +286,11 @@ def test_validator_accepts_official_group_shapes():
     validate_ast_node({"all": [leaf, {"any": [leaf]}, {"not": leaf}]})
 
 
-@pytest.mark.asyncio
-async def test_rail_case_or_less_unknown_fact_and_reasons():
+def test_rail_case_or_less_unknown_fact_and_reasons():
+    asyncio.run(_run_rail_case_or_less_unknown_fact_and_reasons())
+
+
+async def _run_rail_case_or_less_unknown_fact_and_reasons():
     raw = {
         "version": "1.0",
         "default": {"decision": "APPROVE", "reason": "NONE"},

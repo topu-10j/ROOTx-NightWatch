@@ -232,7 +232,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
 
     # "the amount is <val> or more / or less" (with optional units like Taka / minutes)
     m_amt_bound = re.match(
-        r"^(?:the\s+)?amount\s+is\s+(.+?)\s+or_(more|less)$",
+        r"^(?:the\s+)?amount\s+is\s+(.+?)\s+or[ _](more|less)$",
         low,
     )
     if m_amt_bound:
@@ -465,7 +465,7 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
         op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
         return {"fact": fact_slug, "op": op, "value": _restore_literal(m_nat_cmp.group(3), literals)}
 
-    m_nat_bound = re.match(r"^(?:the\s+)?(.+?)\s+is\s+(.+?)\s+or_(more|less)$", low)
+    m_nat_bound = re.match(r"^(?:the\s+)?(.+?)\s+is\s+(.+?)\s+or[ _](more|less)$", low)
     if m_nat_bound:
         fact_slug = re.sub(r"[^a-z0-9_.]+", "_", m_nat_bound.group(1).strip()).strip("_")
         return {
