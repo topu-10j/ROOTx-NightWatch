@@ -5,20 +5,21 @@ from asyncio import Future, Task
 from dataclasses import dataclass, field
 from json import dumps
 
-from .contracts import JsonValue, Response, ValidatedDelivery
+from .contracts import Event, JsonValue, Response
 
 
 @dataclass(frozen=True, slots=True)
 class PendingDelivery:
-    delivery: ValidatedDelivery
+    event: Event
     completion: Future[Response]
     deadline: float
     compile_deadline: float
+    payload_key: str
 
 
 @dataclass(frozen=True, slots=True)
 class CachedResponse:
-    payload: dict[str, JsonValue]
+    payload_key: str
     response: Response
 
 
@@ -36,17 +37,20 @@ class Sequencer:
         self.gap_deadline = loop.time() + gap_timeout_ms / 1000
         try:
             while seq not in self.pending:
+                if loop.time() >= self.gap_deadline:
+                    return min(self.pending)
                 self.wakeup.clear()
                 try:
                     async with asyncio.timeout_at(self.gap_deadline):
                         await self.wakeup.wait()
                 except TimeoutError:
-                    return min(self.pending)
+                    # The loop can dispatch timers a clock tick early.
+                    continue
             return seq
         finally:
             self.gap_deadline = None
 
 
-def same_payload(left: dict[str, JsonValue], right: dict[str, JsonValue]) -> bool:
-    """Compare parsed JSON without conflating booleans and numbers."""
-    return dumps(left, sort_keys=True) == dumps(right, sort_keys=True)
+def payload_key(payload: dict[str, JsonValue]) -> str:
+    """Canonical parsed JSON that keeps booleans and numbers distinct."""
+    return dumps(payload, sort_keys=True, separators=(",", ":"))

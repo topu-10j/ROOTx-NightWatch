@@ -1,12 +1,16 @@
 """Accepted event history owned by Topu."""
 
+from bisect import bisect_left, bisect_right, insort_right
 from collections import defaultdict
 from copy import deepcopy
 from datetime import datetime
 from json import dumps
+from operator import itemgetter
 from typing import Any
 
 from .contracts import Event
+
+type HistoryIndex = dict[tuple[str, str], list[tuple[datetime, int]]]
 
 
 def get_path(event: Event, path: str) -> Any:
@@ -21,7 +25,7 @@ def get_path(event: Event, path: str) -> Any:
 class HistoryStore:
     def __init__(self) -> None:
         self._events: dict[int, tuple[datetime, Event]] = {}
-        self._indexes: dict[str, dict[str, list[int]]] = {}
+        self._indexes: dict[str, HistoryIndex] = {}
 
     def query(
         self,
@@ -37,15 +41,17 @@ class HistoryStore:
             return []
         if key not in self._indexes:
             index = self._indexes[key] = defaultdict(list)
-            for seq, (_, event) in self._events.items():
-                self._index_event(index, key, seq, event)
-        result = []
-        for seq in self._indexes[key].get(dumps(value, sort_keys=True), ()):
-            timestamp, event = self._events[seq]
-            if (event["type"] in types and (since is None or since <= timestamp)
-                    and (until is None or timestamp <= until)):
-                result.append(deepcopy(event))
-        return result
+            for seq, (timestamp, event) in self._events.items():
+                self._index_event(index, key, timestamp, seq, event)
+        index = self._indexes[key]
+        value_key = dumps(value, sort_keys=True)
+        found = []
+        for event_type in types:
+            bucket = index.get((value_key, event_type), ())
+            left = bisect_left(bucket, since, key=itemgetter(0)) if since is not None else 0
+            right = bisect_right(bucket, until, key=itemgetter(0)) if until is not None else len(bucket)
+            found.extend(seq for _, seq in bucket[left:right])
+        return [deepcopy(self._events[seq][1]) for seq in sorted(found)]
 
     def by_seq(self, seq: int) -> Event | None:
         entry = self._events.get(seq)
@@ -56,12 +62,20 @@ class HistoryStore:
         if self._events and seq <= next(reversed(self._events)):
             raise ValueError("history requires strictly ascending sequence numbers")
         stored = deepcopy(event)
-        self._events[seq] = (datetime.fromisoformat(stored["ts"]), stored)
+        timestamp = datetime.fromisoformat(stored["ts"])
+        self._events[seq] = (timestamp, stored)
         for key, index in self._indexes.items():
-            self._index_event(index, key, seq, stored)
+            self._index_event(index, key, timestamp, seq, stored)
 
     @staticmethod
-    def _index_event(index: dict[str, list[int]], key: str, seq: int, event: Event) -> None:
+    def _index_event(
+        index: HistoryIndex, key: str, timestamp: datetime, seq: int, event: Event,
+    ) -> None:
         value = get_path(event, key)
         if value is not None:
-            index[dumps(value, sort_keys=True)].append(seq)
+            bucket = index[dumps(value, sort_keys=True), event["type"]]
+            entry = (timestamp, seq)
+            if not bucket or bucket[-1] <= entry:
+                bucket.append(entry)
+            else:
+                insort_right(bucket, entry)

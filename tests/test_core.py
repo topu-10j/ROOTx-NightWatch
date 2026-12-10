@@ -1,6 +1,8 @@
 import asyncio
 import json
-from datetime import datetime
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from unittest.mock import Mock
 
 import httpx
@@ -12,6 +14,8 @@ from app.contracts import (
 )
 from app.history import HistoryStore
 from app.main import create_app
+from app.sequencer import Sequencer
+from app.session import SessionRegistry
 from app.validation import parse_event
 
 
@@ -324,4 +328,181 @@ def test_builtin_facts_and_event_paths_use_pre_event_inputs(monkeypatch):
     compute.assert_called_once_with("f.sample", item, history)
     assert builtin_facts.resolve_facts(transfer(), state, {"counterparty.is_new"}) == {
         "counterparty.is_new": True,
+    }
+
+
+@pytest.mark.anyio
+async def test_early_timer_cannot_close_gap(monkeypatch):
+    real_timeout = asyncio.timeout_at
+    calls = []
+
+    @asynccontextmanager
+    async def early_once(deadline):
+        calls.append(deadline)
+        if len(calls) == 1:
+            raise TimeoutError
+        async with real_timeout(deadline):
+            yield
+
+    monkeypatch.setattr(asyncio, "timeout_at", early_once)
+    queue = Sequencer(pending={4: Mock()})
+    worker = asyncio.create_task(queue.wait_for_seq(2, 1500))
+    await asyncio.sleep(0)
+    assert not worker.done()
+    assert len(calls) == 2 and calls[0] == calls[1]
+    queue.pending[2] = Mock()
+    queue.wakeup.set()
+    assert await worker == 2
+
+
+@pytest.mark.anyio
+async def test_two_gaps_have_separate_deadlines_and_reject_late_slots():
+    setup = start()
+    setup["config"]["gap_timeout_ms"] = 40
+    async with client() as http:
+        await http.post("/decide", json=setup)
+        began = asyncio.get_running_loop().time()
+        at_seven, at_four = await asyncio.gather(*(
+            http.post("/decide", json=transfer(seq)) for seq in (7, 4)
+        ))
+        assert asyncio.get_running_loop().time() - began >= 0.08
+        assert [at_four.json()["balance_after"], at_seven.json()["balance_after"]] == [1900, 1800]
+        for seq in (2, 3, 5, 6):
+            late = await http.post("/decide", json=transfer(seq))
+            assert (late.status_code, late.json()) == (409, {"error": "STALE_SEQ"})
+
+
+@pytest.mark.anyio
+async def test_cancelled_waiter_conflicting_duplicate_and_replay_snapshot():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    versions = []
+
+    async def blocking_update(raw):
+        versions.append(raw["version"])
+        if raw["version"] == "v2":
+            entered.set()
+            await release.wait()
+        return await compile_ruleset(raw)
+
+    registry = SessionRegistry(fake_services(blocking_update))
+
+    async def submit(payload):
+        return await registry.submit(parse_event(json.dumps(payload).encode()))
+
+    await submit(start())
+    update = event("RULES_UPDATE", rules=rules("v2"))
+    original = asyncio.create_task(submit(update))
+    await entered.wait()
+    identical = asyncio.create_task(submit(dict(reversed(list(update.items())))))
+    original.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await original
+    assert await submit({**update, "rules": rules("v3")}) == (409, {"error": "PAYLOAD_MISMATCH"})
+    release.set()
+    _, body = await identical
+    body["actions"].append({"type": "FREEZE", "account_id": "A-1"})
+    assert await submit(update) == (200, ACK)
+    assert versions == ["v1", "v2"]
+
+
+@pytest.mark.anyio
+async def test_uncooperative_compiler_cannot_delay_activation_or_other_sessions(monkeypatch):
+    monkeypatch.setattr(session, "_COMPILE_BUDGET_SECONDS", 0.05)
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed(raw):
+        if raw["version"] == "v2":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()
+        return await compile_ruleset(raw)
+
+    async with client(fake_services(delayed)) as http:
+        await http.post("/decide", json=start())
+        update = event("RULES_UPDATE", rules=rules("v2", "DECLINE"))
+        try:
+            async with asyncio.timeout(1):
+                failed = await http.post("/decide", json=update)
+                await cancelled.wait()
+                assert (failed.status_code, failed.json()) == (422, {"error": "COMPILATION_FAILED"})
+                assert (await http.post("/decide", json=transfer(3))).json()["decision"] == "APPROVE"
+                assert (await http.post("/decide", json=start("S-2"))).json() == ACK
+        finally:
+            release.set()
+        await asyncio.sleep(0)
+        assert (await http.post("/decide", json=transfer(4))).json()["decision"] == "APPROVE"
+
+
+@pytest.mark.anyio
+async def test_expired_compilation_does_not_install_rules_or_append_history():
+    async def blocking_compile(raw):
+        if raw["version"] == "v2":
+            time.sleep(0.13)
+        return await compile_ruleset(raw)
+
+    registry = SessionRegistry(fake_services(blocking_compile))
+
+    def delivery(payload):
+        return parse_event(json.dumps(payload).encode())
+
+    await registry.submit(delivery(start()))
+    deadline = asyncio.get_running_loop().time() + 0.1
+    with pytest.raises(TimeoutError):
+        await registry.submit(
+            delivery(event("RULES_UPDATE", rules=rules("v2", "DECLINE"))),
+            request_deadline=deadline,
+        )
+    actor = registry.actors["S-1"]
+    assert actor.history.by_seq(2) is None
+    assert actor.state.rules.version == "v1"
+    assert (await registry.submit(delivery(transfer(3))))[1]["balance_after"] == 1900
+
+
+@pytest.mark.anyio
+async def test_malformed_utf8_cannot_consume_sequence_and_deep_extra_can_replay():
+    async with client() as http:
+        await http.post("/decide", json=start())
+        invalid = json.dumps(transfer(memo="\ud800")).encode()
+        rejected = await http.post("/decide", content=invalid)
+        assert (rejected.status_code, rejected.json()) == (400, {"error": "MALFORMED_JSON"})
+        valid = json.dumps(transfer())[:-1] + ',"extra":' + '[' * 600 + '0' + ']' * 600 + '}'
+        first = await http.post("/decide", content=valid)
+        replay = await http.post("/decide", content=valid)
+        assert first.json()["balance_after"] == 1900
+        assert replay.json() == first.json()
+
+
+def test_history_time_index_returns_inclusive_seq_order_with_mixed_types():
+    store = HistoryStore()
+    timestamp = datetime.fromisoformat(TS)
+    before, after = timestamp - timedelta(seconds=1), timestamp + timedelta(seconds=1)
+    for seq in range(1, 501):
+        store.append(event("LOGIN", seq, customer=CUSTOMER, ts=before.isoformat()))
+    store.append(event("LOGIN", 501, customer=CUSTOMER, ts=after.isoformat()))
+    args = dict(key="customer.id", value="C-1", types={"LOGIN", "SIM_SWAP"},
+                since=timestamp, until=after)
+    assert [entry["seq"] for entry in store.query(**args)] == [501]
+    store.append(event("SIM_SWAP", 502, customer=CUSTOMER))
+    store.append(event("LOGIN", 503, customer=CUSTOMER))
+    store.append(event("SIM_SWAP", 504, customer=CUSTOMER, ts=before.isoformat()))
+    assert [entry["seq"] for entry in store.query(**args)] == [501, 502, 503]
+
+
+def test_builtin_dhaka_midnight_and_beneficiary_inclusive_endpoint():
+    midnight = "2026-12-11T00:00:00+06:00"
+    store = HistoryStore()
+    store.append(event("BENEFICIARY_ADD", 2, customer=CUSTOMER, beneficiary=PAYEE,
+                       ts=midnight))
+    state = SessionState("S-1", start()["config"], 3, store,
+                         CompiledRuleset("v1", rules()["default"], []), LedgerState())
+    facts = builtin_facts.resolve_facts(
+        transfer(3, ts=midnight, counterparty={**PAYEE, "first_seen": "2026-12-10"}),
+        state, {"txn.hour", "counterparty.first_seen_days", "counterparty.mins_since_beneficiary_add"},
+    )
+    assert facts == {
+        "txn.hour": 0, "counterparty.first_seen_days": 1, "counterparty.mins_since_beneficiary_add": 0,
     }
