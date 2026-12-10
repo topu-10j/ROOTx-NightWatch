@@ -1,3 +1,37 @@
+# Python
 __pycache__/
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 .venv/
+venv/
+build/
+dist/
+*.egg-info/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.aws/
+.secrets/
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local tooling and additional reference copies
+.foundation-tools/
+.cache/
+.tmp/
+temp/
+tmp/
+*.tmp
+*.swp
+*~
+*.pdf

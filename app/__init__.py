@@ -1,1 +1,1 @@
-"""Night Watch application package."""
+"""Night Watch service."""
