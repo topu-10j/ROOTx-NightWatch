@@ -1,3 +1,4 @@
+from __future__ import annotations
 
 OFFICIAL_REASON_CODES = {
     "ACCOUNT_TAKEOVER",
@@ -14,7 +15,6 @@ def _validate_official_reason(reason: object, context: str) -> None:
         from app.contracts import CompilationError
         raise CompilationError(f"Invalid or disallowed reason code in {context}: {reason!r}")
 
-from __future__ import annotations
 
 from typing import Any
 
