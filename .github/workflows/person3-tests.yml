@@ -1,0 +1,42 @@
+name: Full Repository Test Suite
+
+on:
+  push:
+    branches: [musa]
+    paths:
+      - "app/**"
+      - "tests/**"
+      - "pytest.ini"
+      - "requirements.txt"
+      - ".github/workflows/person3-tests.yml"
+  pull_request:
+    branches: [musa]
+    paths:
+      - "app/**"
+      - "tests/**"
+      - "pytest.ini"
+      - "requirements.txt"
+      - ".github/workflows/person3-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-test-suite:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install project and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest-cov
+      - name: Compile application and tests
+        run: python -m compileall -q app tests
+      - name: Run complete pytest suite
+        run: python -m pytest -q -m "integration or not integration" --cov=app --cov-report=term-missing
