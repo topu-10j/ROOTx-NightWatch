@@ -29,7 +29,7 @@ LlmFallbackFn = Callable[[dict[str, Any]], Awaitable[CompiledRuleset | None] | C
 
 def _ruleset_cache_key(raw: dict[str, Any]) -> str:
     canonical = json.dumps(raw, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return _normalize_f_fact(hashlib.sha256(canonical.encode("utf-8")).hexdigest())
 
 
 def _extract_quoted_literals(text: str) -> tuple[str, list[str]]:
@@ -86,6 +86,7 @@ PUBLISHED_FEATURE_ALIASES = {
 
 
 def _map_published_feature_phrase(raw_fact: str) -> str:
+    raw_fact = _normalize_f_fact(raw_fact)
     cleaned = re.sub(r"^(?:the\s+)?(?:feature\s+)?", "", raw_fact.strip().lower())
     cleaned = re.sub(r"[_\s]+", " ", cleaned).strip()
     if cleaned.startswith("f "):
@@ -256,7 +257,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     if m_card:
         cnt, win = int(m_card.group(1)), int(m_card.group(2))
         fact = "f.card_cnt_5m" if win == 5 else f"f.card_count_{win}m"
-        return {"fact": _map_published_feature_phrase(fact), "op": "gte", "value": cnt}
+        return {"fact": _normalize_f_fact(_map_published_feature_phrase(fact)), "op": "gte", "value": cnt}
 
     # "it is sent by RTGS" / "sent by ATAS"
     m_rail = re.match(r"^(?:it\s+is\s+)?sent\s+by\s+(.+)$", s, flags=re.IGNORECASE)
@@ -265,12 +266,12 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
         val = _restore_literal(raw_rail, literals)
         if isinstance(val, str) and not re.search(r"__qlit_\d+__", raw_rail, flags=re.IGNORECASE):
             val = val.upper()
-        return {"fact": "event.rail", "op": "eq", "value": val}
+        return {"fact": _normalize_f_fact("event.rail"), "op": "eq", "value": val}
 
     # "the customer segment is one of these: ..."
     m_seg_in = re.match(r"^(?:the\s+)?customer\s+segment\s+is\s+(?:one\s+of|in)\s+(.+)$", low)
     if m_seg_in:
-        return {"fact": "event.customer.segment", "op": "in", "value": _parse_list_items(m_seg_in.group(1), literals)}
+        return {"fact": _normalize_f_fact("event.customer.segment"), "op": "in", "value": _parse_list_items(m_seg_in.group(1), literals)}
 
     # "the memo contains any of these, ignoring case: ..."
     m_memo_ci = re.match(
@@ -278,7 +279,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
         low,
     )
     if m_memo_ci:
-        return {"fact": "event.memo", "op": "contains_any", "value": _parse_list_items(m_memo_ci.group(1), literals)}
+        return {"fact": _normalize_f_fact("event.memo"), "op": "contains_any", "value": _parse_list_items(m_memo_ci.group(1), literals)}
 
     # "the account balance is less/more/at least ... than <N> taka"
     m_bal = re.match(
@@ -288,7 +289,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     if m_bal:
         pred = m_bal.group(1)
         op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
-        return {"fact": "account.balance", "op": op, "value": _restore_literal(m_bal.group(2), literals)}
+        return {"fact": _normalize_f_fact("account.balance"), "op": op, "value": _restore_literal(m_bal.group(2), literals)}
 
     # "the amount is <val> or more / or less" (with optional units like Taka / minutes)
     m_amt_bound = re.match(
@@ -297,7 +298,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     )
     if m_amt_bound:
         op = "gte" if m_amt_bound.group(2) == "more" else "lte"
-        return {"fact": "event.amount", "op": op, "value": _restore_literal(m_amt_bound.group(1), literals)}
+        return {"fact": _normalize_f_fact("event.amount"), "op": op, "value": _restore_literal(m_amt_bound.group(1), literals)}
 
     # "the amount is <pred> <val>"
     m_amt_cmp = re.match(
@@ -307,7 +308,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     if m_amt_cmp:
         pred = m_amt_cmp.group(1)
         op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
-        return {"fact": "event.amount", "op": op, "value": _restore_literal(m_amt_cmp.group(2), literals)}
+        return {"fact": _normalize_f_fact("event.amount"), "op": op, "value": _restore_literal(m_amt_cmp.group(2), literals)}
 
     # "the hour in dhaka is at least / more than / less than <N>"
     m_hr = re.match(
@@ -317,18 +318,18 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     if m_hr:
         pred = m_hr.group(1)
         op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
-        return {"fact": "txn.hour", "op": op, "value": _restore_literal(m_hr.group(2), literals)}
+        return {"fact": _normalize_f_fact("txn.hour"), "op": op, "value": _restore_literal(m_hr.group(2), literals)}
 
     # "the payee is a confirmed fraudster"
     if re.search(r"\b(?:payee|counterparty)\s+is\s+(?:a\s+)?confirmed\s+fraudster\b", low):
-        return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
+        return {"fact": _normalize_f_fact("counterparty.confirmed_fraud"), "op": "eq", "value": True}
 
     # "whether the payee is new equals the number 1" / "the payee is new"
     m_new_eq = re.match(r"^(?:whether\s+(?:the\s+)?(?:payee|counterparty)\s+is\s+new|(?:the\s+)?(?:payee|counterparty)\s+is\s+new)\s+equals?\s+(?:the\s+number\s+)?(.+)$", low)
     if m_new_eq:
-        return {"fact": "counterparty.is_new", "op": "eq", "value": _restore_literal(m_new_eq.group(1), literals)}
+        return {"fact": _normalize_f_fact("counterparty.is_new"), "op": "eq", "value": _restore_literal(m_new_eq.group(1), literals)}
     if re.search(r"\b(?:payee|counterparty)\s+is\s+new\b", low):
-        return {"fact": "counterparty.is_new", "op": "eq", "value": True}
+        return {"fact": _normalize_f_fact("counterparty.is_new"), "op": "eq", "value": True}
 
     # generic "<fact_phrase> is missing" or "<fact_phrase> is missing or null"
     m_gen_miss = re.match(r"^(.+?)\s+is\s+missing(?:\s+or\s+(?:null|none))?$", low)
@@ -339,7 +340,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
             "payee age": "event.counterparty.age",
         }
         fact_name = fact_map.get(phrase, phrase.replace(" ", "_"))
-        return {"fact": _map_published_feature_phrase(fact_name), "op": "is_missing", "value": None}
+        return {"fact": _normalize_f_fact(_map_published_feature_phrase(fact_name)), "op": "is_missing", "value": None}
 
     # "the customer's SIM was swapped <N> minutes ago or less"
     m_sim = re.match(
@@ -347,11 +348,11 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
         low,
     )
     if m_sim:
-        return {"fact": "f.mins_since_sim_swap", "op": "lte", "value": int(m_sim.group(1))}
+        return {"fact": _normalize_f_fact("f.mins_since_sim_swap"), "op": "lte", "value": int(m_sim.group(1))}
 
     # "it's a transfer to a payee they have never paid before"
     if re.search(r"\btransfer\b.*\bnever\s+paid\s+before\b", low):
-        return {"fact": "counterparty.is_new", "op": "eq", "value": True}
+        return {"fact": _normalize_f_fact("counterparty.is_new"), "op": "eq", "value": True}
 
     # "<N> or more outgoing payments ... in the <W> minutes before this one"
     m_out_cnt = re.match(
@@ -361,7 +362,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     if m_out_cnt:
         threshold = int(m_out_cnt.group(1))
         win = int(m_out_cnt.group(2))
-        return {"fact": f"f.out_count_{win}m", "op": "gte", "value": threshold}
+        return {"fact": _normalize_f_fact(f"f.out_count_{win)}m", "op": "gte", "value": threshold}
 
     # "failed to log in <N> or more times in the <W> minutes before this event"
     m_fail_login = re.match(
@@ -371,7 +372,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     if m_fail_login:
         threshold = int(m_fail_login.group(1))
         win = int(m_fail_login.group(2))
-        return {"fact": f"f.failed_logins_{win}m", "op": "gte", "value": threshold}
+        return {"fact": _normalize_f_fact(f"f.failed_logins_{win)}m", "op": "gte", "value": threshold}
 
     # "the amount is <N> Taka or more" / "at least <N> Taka"
     m_amt_gte = re.match(
@@ -380,12 +381,12 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
     )
     if m_amt_gte:
         val = int(m_amt_gte.group(1) or m_amt_gte.group(2))
-        return {"fact": "event.amount", "op": "gte", "value": val}
+        return {"fact": _normalize_f_fact("event.amount"), "op": "gte", "value": val}
 
     # "the amount is at least <N> Taka"
     m_amt_at_least = re.match(r"^(?:the\s+)?amount\s+is\s+at\s+least\s+(\d+)\s*(?:taka)?$", low)
     if m_amt_at_least:
-        return {"fact": "event.amount", "op": "gte", "value": int(m_amt_at_least.group(1))}
+        return {"fact": _normalize_f_fact("event.amount"), "op": "gte", "value": int(m_amt_at_least.group(1))}
 
     # "this account already made at least <N> outgoing payment(s) (...) in the <W> minutes before this one"
     m_out_at_least = re.match(
@@ -393,7 +394,7 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
         low,
     )
     if m_out_at_least:
-        return {"fact": f"f.out_count_{int(m_out_at_least.group(2))}m", "op": "gte", "value": int(m_out_at_least.group(1))}
+        return {"fact": _normalize_f_fact(f"f.out_count_{int(m_out_at_least.group(2)))}m", "op": "gte", "value": int(m_out_at_least.group(1))}
 
     return None
 
@@ -410,7 +411,7 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
     # Handle "<fact> is missing or null" before splitting on "or"
     m_miss_or_null = re.match(r"^([a-z0-9_.]+)\s+is\s+missing\s+or\s+null$", low)
     if m_miss_or_null:
-        return {"fact": m_miss_or_null.group(1), "op": "is_missing", "value": None}
+        return {"fact": _normalize_f_fact(m_miss_or_null.group(1)), "op": "is_missing", "value": None}
 
     if not s or low in ("empty all", "empty_all", "empty", "none", "true", "always"):
         return {"all": []}
@@ -470,7 +471,7 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
     # is_missing
     m_missing = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+missing(?:\s+or\s+null)?|missing)$", low)
     if m_missing:
-        return {"fact": m_missing.group(1), "op": "is_missing", "value": None}
+        return {"fact": _normalize_f_fact(m_missing.group(1)), "op": "is_missing", "value": None}
 
     # contains_any
     m_contains = re.match(
@@ -480,20 +481,20 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
     if m_contains:
         fact_name = m_contains.group(1)
         items = _parse_list_items(m_contains.group(2), literals)
-        return {"fact": _map_published_feature_phrase(fact_name), "op": "contains_any", "value": items}
+        return {"fact": _normalize_f_fact(_map_published_feature_phrase(fact_name)), "op": "contains_any", "value": items}
 
     # in / not_in list
     m_in = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+one\s+of|in)\s+(.+)$", low)
     if m_in:
         fact_name = m_in.group(1)
         items = _parse_list_items(m_in.group(2), literals)
-        return {"fact": _map_published_feature_phrase(fact_name), "op": "in", "value": items}
+        return {"fact": _normalize_f_fact(_map_published_feature_phrase(fact_name)), "op": "in", "value": items}
 
     m_not_in = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+none\s+of|not[_\s]+in)\s+(.+)$", low)
     if m_not_in:
         fact_name = m_not_in.group(1)
         items = _parse_list_items(m_not_in.group(2), literals)
-        return {"fact": _map_published_feature_phrase(fact_name), "op": "not_in", "value": items}
+        return {"fact": _normalize_f_fact(_map_published_feature_phrase(fact_name)), "op": "not_in", "value": items}
 
     # Symbolic & word comparison operators
     op_patterns: list[tuple[str, str]] = [
@@ -510,7 +511,7 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
             fact_name = m_cmp.group(1)
             rhs = _restore_literal(m_cmp.group(2), literals)
             return {
-                "fact": _map_published_feature_phrase(fact_name),
+                "fact": _normalize_f_fact(_map_published_feature_phrase(fact_name)),
                 "op": op_name,
                 "value": rhs,
             }
@@ -523,13 +524,13 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
         fact_slug = re.sub(r"[^a-z0-9_.]+", "_", m_nat_cmp.group(1).strip()).strip("_")
         pred = m_nat_cmp.group(2)
         op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
-        return {"fact": _map_published_feature_phrase(fact_slug), "op": op, "value": _restore_literal(m_nat_cmp.group(3), literals)}
+        return {"fact": _normalize_f_fact(_map_published_feature_phrase(fact_slug)), "op": op, "value": _restore_literal(m_nat_cmp.group(3), literals)}
 
     m_nat_bound = re.match(r"^(?:the\s+)?(.+?)\s+is\s+(.+?)\s+or[ _](more|less)$", low)
     if m_nat_bound:
         fact_slug = re.sub(r"[^a-z0-9_.]+", "_", m_nat_bound.group(1).strip()).strip("_")
         return {
-            "fact": _map_published_feature_phrase(fact_slug),
+            "fact": _normalize_f_fact(_map_published_feature_phrase(fact_slug)),
             "op": "gte" if m_nat_bound.group(3) == "more" else "lte",
             "value": _restore_literal(m_nat_bound.group(2), literals),
         }
@@ -545,6 +546,18 @@ OFFICIAL_REASONS = {
     "DORMANT_REACTIVATION",
     "NONE",
 }
+
+
+
+def _normalize_f_fact(fact_name: str) -> str:
+    if not isinstance(fact_name, str):
+        return fact_name
+    s = fact_name.strip()
+    if s.lower().startswith("f."):
+        body = re.sub(r"[\s]+", "_", s[2:].strip().lower())
+        body = re.sub(r"_+", "_", body).strip("_")
+        return f"f.{body}" if body else s
+    return s
 
 
 def _compile_disabled_rule(raw_rule: dict, idx: int) -> CompiledRule:
