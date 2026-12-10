@@ -711,3 +711,65 @@ def test_sum_preserves_exact_large_integer_arithmetic():
     store.append(event("TRANSFER", seq=2, ts=stamp(-1), amount=2))
     assert compute_feature("f.out_sum_30m", event("LOGIN"), store) == huge + 2
     assert isinstance(compute_feature("f.out_sum_30m", event("LOGIN"), store), int)
+
+
+def test_all_bounded_features_use_real_history_store_inclusive_time_bounds():
+    for name, spec in FEATURES.items():
+        if spec.window_minutes is None:
+            continue
+        current = event("SESSION_END", ts=stamp())
+        group_value = dotted_get(current, spec.key)
+        store = HistoryStore()
+
+        outside = event(sorted(spec.event_types)[0], seq=1,
+                        ts=stamp(-spec.window_minutes, -1), amount=900,
+                        agent_id="OUTSIDE", success=False,
+                        counterparty={"account_id": "P1", "first_seen": None})
+        at_left_edge = event(sorted(spec.event_types)[0], seq=2,
+                             ts=stamp(-spec.window_minutes), amount=250,
+                             agent_id="EDGE", success=False,
+                             counterparty={"account_id": "P1", "first_seen": None})
+        _set_group(outside, spec.key, group_value)
+        _set_group(at_left_edge, spec.key, group_value)
+
+        if name == "f.dev_big_60m":
+            outside["amount"] = at_left_edge["amount"] = 10000
+        if name == "f.small_card_10m":
+            outside["amount"] = at_left_edge["amount"] = 100
+
+        store.append(outside)
+        store.append(at_left_edge)
+        actual = compute_feature(name, current, store)
+
+        if spec.aggregate == "count":
+            expected = 1
+        elif spec.aggregate in {"sum", "max"}:
+            expected = at_left_edge["amount"]
+        elif spec.aggregate == "distinct":
+            expected = 1
+        else:
+            raise AssertionError(f"Unexpected bounded aggregate: {name} / {spec.aggregate}")
+        assert actual == expected, f"HistoryStore boundary mismatch for {name}: {actual!r}"
+
+
+def test_null_current_group_key_is_missing_for_every_feature():
+    for name, spec in FEATURES.items():
+        current = event("SESSION_END")
+        _set_group(current, spec.key, None)
+        assert compute_feature(name, current, HistoryStore()) is None, name
+
+
+def test_current_event_policy_is_correct_for_all_49_features():
+    for name, spec in FEATURES.items():
+        current = event(sorted(spec.event_types)[0], amount=250,
+                        agent_id="AG-CURRENT", success=False,
+                        counterparty={"account_id": "P1", "first_seen": None})
+        result = compute_feature(name, current, HistoryStore())
+        if not spec.include_current:
+            assert result == spec.empty_result, name
+        elif spec.aggregate == "distinct":
+            assert result == 1, name
+        elif spec.aggregate in {"sum", "max"}:
+            assert result == 250, name
+        else:
+            raise AssertionError(f"Unexpected inclusive aggregate for {name}")
