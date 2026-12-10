@@ -21,12 +21,13 @@ def _strict_eq(a: Any, b: Any) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a is b
     if _is_number(a) and _is_number(b):
-        return a == b  # Python compares int/float exactly without float() coercion
-    return type(a) is type(b) and a == b  # Exact, case-sensitive string equality
+        # Python compares int/float without coercing the integer to a float first.
+        return a == b
+    return type(a) is type(b) and a == b
 
 
 def _normalize_text(val: str) -> str:
-    # Canonical Unicode normalization plus Unicode-aware, case-insensitive matching.
+    # NFC normalization plus Unicode-aware case folding; normalize again after folding.
     folded = unicodedata.normalize("NFC", val).casefold()
     return unicodedata.normalize("NFC", folded)
 
@@ -112,13 +113,13 @@ def eval_ast(node: dict[str, Any], facts: dict[str, FactValue]) -> bool:
     # Legacy operator/clauses shapes remain accepted for existing compiled rules.
     if "all" in node or node.get("op") == "all":
         clauses = node.get("all", node.get("clauses", []))
-        return all(eval_ast(child, facts) for child in clauses)
+        return isinstance(clauses, list) and all(eval_ast(child, facts) for child in clauses)
     if "any" in node or node.get("op") == "any":
         clauses = node.get("any", node.get("clauses", []))
-        return any(eval_ast(child, facts) for child in clauses)
+        return isinstance(clauses, list) and any(eval_ast(child, facts) for child in clauses)
     if "not" in node or node.get("op") == "not":
         child = node["not"] if "not" in node else node.get("child")
-        if child is None:
+        if not isinstance(child, dict):
             return False
         return not eval_ast(child, facts)
     return eval_leaf(node, facts)
