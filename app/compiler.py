@@ -55,6 +55,7 @@ def _restore_literal(token: str, literals: list[str]) -> Any:
             return literals[idx]
 
     # Strip trailing unit words like "taka" or "minutes" after a number
+    s = re.sub(r"\s+or_(?:more|less)$", "", s, flags=re.IGNORECASE).strip()
     m_num_unit = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*(?:taka|minutes?|mins?|hours?|hrs?|days?)", s, flags=re.IGNORECASE)
     if m_num_unit:
         s = m_num_unit.group(1)
@@ -172,8 +173,97 @@ def _extract_outcome_and_stop(text_norm: str) -> tuple[str, str, bool, bool]:
 
 
 def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, Any] | None:
-    s = clause.strip().rstrip(". ,;")
+    s = re.sub(r"\s+once\s+that\s+matches.*$", "", clause.strip(), flags=re.IGNORECASE).rstrip(". ,;")
     low = s.lower()
+
+    # "the same card was used for <N> or more card payments in the <W> minutes before this one"
+    m_card = re.match(
+        r"^(?:(?:the\s+same|this)\s+card\s+was\s+used\s+for\s+|there\s+(?:are|were)\s+)(\d+)\s+or\s+more\s+card\s+payments?\s+in\s+the\s+(\d+)\s+minutes?\s+before\s+(?:this\s+one|this\s+event)$",
+        low,
+    )
+    if m_card:
+        cnt, win = int(m_card.group(1)), int(m_card.group(2))
+        fact = "f.card_cnt_5m" if win == 5 else f"f.card_count_{win}m"
+        return {"fact": fact, "op": "gte", "value": cnt}
+
+    # "it is sent by ATAS" / "sent by ATAS"
+    m_rail = re.match(r"^(?:it\s+is\s+)?sent\s+by\s+(.+)$", low)
+    if m_rail:
+        val = _restore_literal(m_rail.group(1), literals)
+        return {"fact": "event.rail", "op": "eq", "value": val}
+
+    # "the customer segment is one of these: ..."
+    m_seg_in = re.match(r"^(?:the\s+)?customer\s+segment\s+is\s+(?:one\s+of|in)\s+(.+)$", low)
+    if m_seg_in:
+        return {"fact": "event.customer.segment", "op": "in", "value": _parse_list_items(m_seg_in.group(1), literals)}
+
+    # "the memo contains any of these, ignoring case: ..."
+    m_memo_ci = re.match(
+        r"^(?:the\s+)?memo\s+contains[\s_]+any(?:\s+of\s+these,?\s+ignoring\s+case:?|\s+ignoring\s+case:?)?\s+(.+)$",
+        low,
+    )
+    if m_memo_ci:
+        return {"fact": "event.memo", "op": "contains_any", "value": _parse_list_items(m_memo_ci.group(1), literals)}
+
+    # "the account balance is less/more/at least ... than <N> taka"
+    m_bal = re.match(
+        r"^(?:the\s+)?account\s+balance\s+is\s+(more\s+than|greater\s+than|less\s+than|at\s+least|no\s+more\s+than|at\s+most)\s+(.+)$",
+        low,
+    )
+    if m_bal:
+        pred = m_bal.group(1)
+        op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
+        return {"fact": "account.balance", "op": op, "value": _restore_literal(m_bal.group(2), literals)}
+
+    # "the amount is <pred> <val>" or "<val> or more / or less"
+    m_amt_cmp = re.match(
+        r"^(?:the\s+)?amount\s+is\s+(more\s+than|greater\s+than|less\s+than|at\s+least|no\s+more\s+than|at\s+most)\s+(.+)$",
+        low,
+    )
+    if m_amt_cmp:
+        pred = m_amt_cmp.group(1)
+        op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
+        return {"fact": "event.amount", "op": op, "value": _restore_literal(m_amt_cmp.group(2), literals)}
+
+    m_amt_bound = re.match(
+        r"^(?:the\s+)?amount\s+is\s+(.+?)\s+or_(more|less)$",
+        low,
+    )
+    if m_amt_bound:
+        op = "gte" if m_amt_bound.group(2) == "more" else "lte"
+        return {"fact": "event.amount", "op": op, "value": _restore_literal(m_amt_bound.group(1), literals)}
+
+    # "the hour in dhaka is at least / more than / less than <N>"
+    m_hr = re.match(
+        r"^(?:the\s+)?hour(?:\s+in\s+dhaka)?\s+is\s+(more\s+than|greater\s+than|less\s+than|at\s+least|no\s+more\s+than|at\s+most)\s+(.+)$",
+        low,
+    )
+    if m_hr:
+        pred = m_hr.group(1)
+        op = "gte" if "at least" in pred else ("lte" if ("no more" in pred or "at most" in pred) else ("gt" if ("more" in pred or "greater" in pred) else "lt"))
+        return {"fact": "txn.hour", "op": op, "value": _restore_literal(m_hr.group(2), literals)}
+
+    # "the payee is a confirmed fraudster"
+    if re.search(r"\b(?:payee|counterparty)\s+is\s+(?:a\s+)?confirmed\s+fraudster\b", low):
+        return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
+
+    # "whether the payee is new equals the number 1" / "the payee is new"
+    m_new_eq = re.match(r"^(?:whether\s+(?:the\s+)?(?:payee|counterparty)\s+is\s+new|(?:the\s+)?(?:payee|counterparty)\s+is\s+new)\s+equals?\s+(?:the\s+number\s+)?(.+)$", low)
+    if m_new_eq:
+        return {"fact": "counterparty.is_new", "op": "eq", "value": _restore_literal(m_new_eq.group(1), literals)}
+    if re.search(r"\b(?:payee|counterparty)\s+is\s+new\b", low):
+        return {"fact": "counterparty.is_new", "op": "eq", "value": True}
+
+    # generic "<fact_phrase> is missing" or "<fact_phrase> is missing or null"
+    m_gen_miss = re.match(r"^(.+?)\s+is\s+missing(?:\s+or\s+(?:null|none))?$", low)
+    if m_gen_miss:
+        phrase = m_gen_miss.group(1).strip()
+        fact_map = {
+            "the payee age": "event.counterparty.age",
+            "payee age": "event.counterparty.age",
+        }
+        fact_name = fact_map.get(phrase, phrase.replace(" ", "_"))
+        return {"fact": fact_name, "op": "is_missing", "value": None}
 
     # "the customer's SIM was swapped <N> minutes ago or less"
     m_sim = re.match(
@@ -236,28 +326,29 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
     s = _strip_outer_parens(clause)
     s = re.sub(r"\bon\s+top\s+of\s+(?:both\s+of\s+those|that)\b", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"\s+", " ", s).strip(" ,;")
-    # protect boundary phrases "or more" / "or less" from the boolean OR split
+    # protect boundary phrases "or more" / "or less" and "is missing or null" from boolean OR split
+    s = re.sub(r"\b(is\s+missing)\s+or\s+(?:null|none)\b", r"\1", s, flags=re.IGNORECASE).strip(" ,;")
     s = re.sub(r"\bor\s+(more|less)\b", r"or_\1", s, flags=re.IGNORECASE).strip(" ,;")
     low = s.lower()
 
     # Handle "<fact> is missing or null" before splitting on "or"
     m_miss_or_null = re.match(r"^([a-z0-9_.]+)\s+is\s+missing\s+or\s+null$", low)
     if m_miss_or_null:
-        return {"op": "is_missing", "fact": m_miss_or_null.group(1)}
+        return {"fact": m_miss_or_null.group(1), "op": "is_missing", "value": None}
 
     if not s or low in ("empty all", "empty_all", "empty", "none", "true", "always"):
-        return {"op": "all", "clauses": []}
+        return {"all": []}
     if low in ("empty any", "empty_any", "false", "never"):
-        return {"op": "any", "clauses": []}
+        return {"any": []}
 
     # Negation wrappers: "it is not the case that ..." or "not ..."
     m_it_not = re.match(r"^it\s+is\s+not\s+the\s+case\s+that\s+(.+)$", s, flags=re.IGNORECASE)
     if m_it_not:
-        return {"op": "not", "child": _parse_condition_clause(m_it_not.group(1), literals)}
+        return {"not": _parse_condition_clause(m_it_not.group(1), literals)}
 
     m_not = re.match(r"^not\s+(.+)$", s, flags=re.IGNORECASE)
     if m_not:
-        return {"op": "not", "child": _parse_condition_clause(m_not.group(1), literals)}
+        return {"not": _parse_condition_clause(m_not.group(1), literals)}
 
     # Explicit group header: "all of: ..." / "any of: ..."
     m_hdr = re.match(r"^(all|any)(?:\s+of)?\s*[:(]\s*(.+?)\s*\)?$", s, flags=re.IGNORECASE)
@@ -265,34 +356,34 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
         grp_op = m_hdr.group(1).lower()
         body = _strip_outer_parens(m_hdr.group(2))
         if not body or body.lower() in ("empty", "none"):
-            return {"op": grp_op, "clauses": []}
+            return {grp_op: []}
         sep_pat = r"\s+and\s+" if grp_op == "all" else r"\s+or\s+"
         sub_parts = _split_top_level(body, sep_pat)
         if len(sub_parts) > 1:
-            return {"op": grp_op, "clauses": [_parse_condition_clause(p, literals) for p in sub_parts]}
-        return {"op": grp_op, "clauses": [_parse_condition_clause(body, literals)]}
+            return {grp_op: [_parse_condition_clause(p, literals) for p in sub_parts]}
+        return {grp_op: [_parse_condition_clause(body, literals)]}
 
     # "either <A> or <B>"
     m_either = re.match(r"^either\s+(.+)$", s, flags=re.IGNORECASE)
     if m_either:
         or_sub = _split_top_level(m_either.group(1), r"\s+or\s+")
         if len(or_sub) > 1:
-            return {"op": "any", "clauses": [_parse_condition_clause(p, literals) for p in or_sub]}
+            return {"any": [_parse_condition_clause(p, literals) for p in or_sub]}
 
     # "A and either B or C": split top-level AND first so the either-group stays an any-group
     if re.search(r"\band\s+either\b", s, flags=re.IGNORECASE):
         _and_first = _split_top_level(s, r"\s+and\s+")
         if len(_and_first) > 1:
-            return {"op": "all", "clauses": [_parse_condition_clause(p, literals) for p in _and_first]}
+            return {"all": [_parse_condition_clause(p, literals) for p in _and_first]}
 
     # Top-level boolean combinators: "or" first (lower precedence), then "and"
     or_parts = _split_top_level(s, r"\s+or\s+")
     if len(or_parts) > 1:
-        return {"op": "any", "clauses": [_parse_condition_clause(p, literals) for p in or_parts]}
+        return {"any": [_parse_condition_clause(p, literals) for p in or_parts]}
 
     and_parts = _split_top_level(s, r"\s+and\s+")
     if len(and_parts) > 1:
-        return {"op": "all", "clauses": [_parse_condition_clause(p, literals) for p in and_parts]}
+        return {"all": [_parse_condition_clause(p, literals) for p in and_parts]}
 
     s = re.sub(r"\bor_(more|less)\b", r"or \1", s, flags=re.IGNORECASE).strip(" ,;")
     low = s.lower()
@@ -303,7 +394,7 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
     # is_missing
     m_missing = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+missing(?:\s+or\s+null)?|missing)$", low)
     if m_missing:
-        return {"op": "is_missing", "fact": m_missing.group(1)}
+        return {"fact": m_missing.group(1), "op": "is_missing", "value": None}
 
     # contains_any
     m_contains = re.match(
@@ -313,20 +404,20 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
     if m_contains:
         fact_name = m_contains.group(1)
         items = _parse_list_items(m_contains.group(2), literals)
-        return {"op": "contains_any", "fact": fact_name, "values": items}
+        return {"fact": fact_name, "op": "contains_any", "value": items}
 
     # in / not_in list
     m_in = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+one\s+of|in)\s+(.+)$", low)
     if m_in:
         fact_name = m_in.group(1)
         items = _parse_list_items(m_in.group(2), literals)
-        return {"op": "in", "fact": fact_name, "values": items}
+        return {"fact": fact_name, "op": "in", "value": items}
 
     m_not_in = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+none\s+of|not[_\s]+in)\s+(.+)$", low)
     if m_not_in:
         fact_name = m_not_in.group(1)
         items = _parse_list_items(m_not_in.group(2), literals)
-        return {"op": "not_in", "fact": fact_name, "values": items}
+        return {"fact": fact_name, "op": "not_in", "value": items}
 
     # Symbolic & word comparison operators
     op_patterns: list[tuple[str, str]] = [
@@ -346,8 +437,6 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
                 "fact": fact_name,
                 "op": op_name,
                 "value": rhs,
-                "left": {"fact": fact_name},
-                "right": rhs,
             }
 
     raise CompilationError(f"Unsupported rule condition syntax: {clause!r}")
