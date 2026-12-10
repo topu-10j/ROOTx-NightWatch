@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any, Awaitable, Callable
 
+from app.ast_validator import validate_ruleset
 from app.contracts import CompilationError, CompiledRule, CompiledRuleset
 
 
@@ -266,6 +267,7 @@ async def compile_ruleset(
             default=dict(default),
             rules=compiled_rules,
         )
+        validate_ruleset(ruleset)
         _CACHE[cache_key] = ruleset
         return ruleset
     except CompilationError as primary_err:

@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+from typing import Any
+
+from app.contracts import CompilationError, CompiledRule, CompiledRuleset
+
+
+MAX_AST_DEPTH = 16
+COMPARISON_OPS = frozenset({"eq", "neq", "gt", "gte", "lt", "lte"})
+MEMBERSHIP_OPS = frozenset({"in", "contains_any"})
+LOGICAL_GROUP_OPS = frozenset({"all", "any"})
+ALLOWED_DECISIONS = frozenset({"DECLINE", "HOLD", "APPROVE"})
+
+
+def _is_valid_scalar_literal(val: Any) -> bool:
+    return val is None or isinstance(val, (bool, int, float, str))
+
+
+def validate_ast_node(node: Any, *, depth: int = 0, max_depth: int = MAX_AST_DEPTH) -> None:
+    if depth > max_depth:
+        raise CompilationError(f"AST exceeds maximum allowed depth ({max_depth})")
+
+    if not isinstance(node, dict):
+        raise CompilationError("AST node must be a dict")
+
+    op = node.get("op")
+    if not isinstance(op, str) or not op:
+        raise CompilationError("AST node missing valid string 'op'")
+
+    if op in LOGICAL_GROUP_OPS:
+        clauses = node.get("clauses")
+        if not isinstance(clauses, list):
+            raise CompilationError(f"Operator {op!r} requires a 'clauses' list")
+        for child in clauses:
+            validate_ast_node(child, depth=depth + 1, max_depth=max_depth)
+        return
+
+    if op == "not":
+        child = node.get("child")
+        if child is None:
+            raise CompilationError("Operator 'not' requires a 'child' node")
+        validate_ast_node(child, depth=depth + 1, max_depth=max_depth)
+        return
+
+    if op == "is_missing":
+        fact = node.get("fact")
+        if not isinstance(fact, str) or not fact.strip():
+            raise CompilationError("Operator 'is_missing' requires a non-empty 'fact' string")
+        return
+
+    if op in MEMBERSHIP_OPS:
+        fact = node.get("fact")
+        if not isinstance(fact, str) or not fact.strip():
+            raise CompilationError(f"Operator {op!r} requires a non-empty 'fact' string")
+        values = node.get("values")
+        if not isinstance(values, list) or not all(_is_valid_scalar_literal(v) for v in values):
+            raise CompilationError(f"Operator {op!r} requires a 'values' list of scalar literals")
+        return
+
+    if op in COMPARISON_OPS:
+        left = node.get("left")
+        if not isinstance(left, dict) or not isinstance(left.get("fact"), str) or not left["fact"].strip():
+            raise CompilationError(f"Operator {op!r} requires 'left': {{'fact': '<name>'}}")
+        if "right" not in node or not _is_valid_scalar_literal(node.get("right")):
+            raise CompilationError(f"Operator {op!r} requires a valid scalar 'right' literal")
+        return
+
+    raise CompilationError(f"Unsupported AST operator: {op!r}")
+
+
+def validate_then_block(then: Any) -> None:
+    if not isinstance(then, dict):
+        raise CompilationError("Rule 'then' block must be a dict")
+    decision = then.get("decision")
+    if not isinstance(decision, str) or decision not in ALLOWED_DECISIONS:
+        raise CompilationError(f"Invalid rule decision: {decision!r}")
+    freeze = then.get("freeze", False)
+    if not isinstance(freeze, bool):
+        raise CompilationError("Rule 'then.freeze' must be a boolean")
+    reason = then.get("reason")
+    if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+        raise CompilationError("Rule 'then.reason' must be a non-empty string if provided")
+
+
+def validate_compiled_rule(rule: CompiledRule, *, max_depth: int = MAX_AST_DEPTH) -> None:
+    if not isinstance(rule.id, str) or not rule.id.strip():
+        raise CompilationError("CompiledRule missing valid 'id'")
+    if isinstance(rule.priority, bool) or not isinstance(rule.priority, int):
+        raise CompilationError(f"Rule {rule.id!r} has invalid 'priority'")
+    if not isinstance(rule.enabled, bool):
+        raise CompilationError(f"Rule {rule.id!r} has invalid 'enabled'")
+    if not isinstance(rule.stop, bool):
+        raise CompilationError(f"Rule {rule.id!r} has invalid 'stop'")
+    validate_ast_node(rule.when, depth=0, max_depth=max_depth)
+    validate_then_block(rule.then)
+
+
+def validate_ruleset(ruleset: CompiledRuleset, *, max_depth: int = MAX_AST_DEPTH) -> CompiledRuleset:
+    if not isinstance(ruleset, CompiledRuleset):
+        raise CompilationError("Expected CompiledRuleset instance")
+    if not isinstance(ruleset.version, str) or not ruleset.version.strip():
+        raise CompilationError("Ruleset 'version' must be a non-empty string")
+    if not isinstance(ruleset.default, dict):
+        raise CompilationError("Ruleset 'default' must be a dict")
+    if not isinstance(ruleset.rules, list):
+        raise CompilationError("Ruleset 'rules' must be a list")
+
+    for rule in ruleset.rules:
+        validate_compiled_rule(rule, max_depth=max_depth)
+    return ruleset

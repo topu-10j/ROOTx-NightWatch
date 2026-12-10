@@ -77,3 +77,44 @@ def test_compile_failure_raises_compilation_error() -> None:
         assert False, "Expected CompilationError"
     except CompilationError as exc:
         assert exc.code == "COMPILATION_FAILED"
+
+
+from app.ast_validator import validate_ast_node, validate_ruleset
+
+
+def test_ast_validator_allows_unknown_fact_and_intentional_type_mismatch() -> None:
+    node = {
+        "op": "gt",
+        "left": {"fact": "unknown.custom_feature_99m"},
+        "right": "not-a-number",
+    }
+    validate_ast_node(node)
+
+
+def test_ast_validator_rejects_excessive_depth() -> None:
+    deep: dict = {"op": "is_missing", "fact": "x"}
+    for _ in range(20):
+        deep = {"op": "not", "child": deep}
+
+    try:
+        validate_ast_node(deep, max_depth=5)
+        assert False, "Expected CompilationError for max_depth"
+    except CompilationError as exc:
+        assert exc.code == "COMPILATION_FAILED"
+
+
+def test_validate_ruleset_checks_all_rules() -> None:
+    rs = CompiledRuleset(
+        version="1.0",
+        default={"decision": "APPROVE"},
+        rules=[
+            CompiledRule(
+                id="R-1",
+                priority=1,
+                enabled=False,
+                when={"op": "gte", "left": {"fact": "account.balance"}, "right": 100},
+                then={"decision": "HOLD", "freeze": False},
+            )
+        ],
+    )
+    assert validate_ruleset(rs).version == "1.0"
