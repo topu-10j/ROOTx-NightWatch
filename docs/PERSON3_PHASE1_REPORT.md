@@ -1,36 +1,35 @@
-# ROOTx Night Watch — Person 3 Phase 1 Report
+# Person 3 — Phase 1 and Phase 2 Progress Report
 
-## Ownership
-Person 3 owns only `app/feature_registry.py`, `app/aggregations.py`, `app/features.py`, and `tests/test_features.py`. This work does not replace the shared HistoryReader or edit another member's module.
+## Ownership and scope
+Person 3 owns only `app/feature_registry.py`, `app/aggregations.py`, `app/features.py`, and `tests/test_features.py`. The authorized CI workflow is `.github/workflows/person3-tests.yml`. No Person 1, 2 or 4 source file was edited, overwritten or deleted.
 
 ## Official feature audit
-Checked against `Night_Watch_Rule_Language.pdf`, Section 1.6 and the feature table, pages 11–15. The registry has 49 concrete keys:
+Audited against Night_Watch_Rule_Language.pdf, §1.6 and Keyword Table, printed pages 11–15. The independent contract test contains all 49 exact feature definitions and verifies event types, grouping path, window, aggregation, value path and current-event inclusion. Exactly six features include the current event:
+- `f.agents_90m`
+- `f.card_max_120m`
+- `f.cp_senders_30m`
+- `f.out_sum_30m_inc`
+- `f.senders_15m`
+- `f.senders_to_cp_60m`
 
-`card_30m`, `card_cnt_5m`, `card_count_10m`, `card_max_120m`, `card_max_30m`, `card_txn_15m`, `agents_90m`, `bills_20m`, `cash_count_60m`, `cash_max_45m`, `cashouts_10m`, `cp_senders_30m`, `payers_60m`, `senders_15m`, `senders_to_cp_60m`, `cust_amt_60m`, `dev_big_60m`, `dev_fail_30m`, `dev_people_60m`, `devices_60m`, `failed_25m`, `failed_logins_20m`, `failed_logins_30m`, `failed_logins_45m`, `failed_logins_60m`, `last_memo`, `last_out_memo`, `last_reset_method`, `new_device`, `mins_since_device_change`, `mins_since_fail`, `mins_since_login`, `mins_since_out`, `mins_since_reset`, `mins_since_sim_swap`, `out_cnt_60m`, `out_count_10m`, `out_count_15m`, `out_count_20m`, `out_count_25m`, `out_count_30m`, `out_new_sum_90m`, `out_sum_30m_inc`, `out_sum_15m`, `out_sum_30m`, `out_sum_60m`, `out_sum_90m`, `small_card_10m`, `tr_max_60m`.
+## Test coverage added
+- Independent 49-feature contract audit.
+- One historical-event execution check for every registered feature.
+- Group-key isolation check for every feature.
+- Missing-current-group check for every feature.
+- Every bounded feature: exact left edge included; one second before excluded.
+- Existing current-event, threshold, missing/null, strict JSON equality, latest-value, whole-minute floor, and Night 0 P-03 regression tests retained.
 
-Only these six include the current event if it qualifies: `f.agents_90m`, `f.card_max_120m`, `f.cp_senders_30m`, `f.out_sum_30m_inc`, `f.senders_15m`, `f.senders_to_cp_60m`.
-
-## Implemented
-- Declarative immutable FeatureSpec registry.
-- Generic count, sum, max, distinct, latest and minutes-since aggregation.
-- Dotted path lookup, strict JSON type comparison, timestamp parsing and inclusive windows.
-- HistoryReader-backed single-feature API and batch helper.
-- Correct missing/null handling for `counterparty.first_seen` in `out_new_sum_90m`.
-- Read-only computation and no mutation of event/history.
-
-## Local verification
-- `python -m pytest -q`: 80 passed.
-- `python -m compileall -q app tests`: passed.
-- pytest-cov: 87% total (aggregations 85%, registry 87%, features 90%).
-- Night 0 P-03 feature values reproduced in a dedicated test: `mins_since_sim_swap=15`, `out_count_10m=0`, `failed_logins_45m=2`.
-
-## GitHub CI status
-Workflow: `.github/workflows/person3-tests.yml`. The branch's Actions run list returned zero runs and the commit status API returned no checks at verification time. The workflow endpoint returned 404. Therefore GitHub-hosted execution is pending; local tests must not be represented as a GitHub Actions pass.
+## Latest verification
+- Local: 85 passed; compileall passed; 87% total coverage.
+- GitHub Actions run: https://github.com/topu-10j/ROOTx-NightWatch/actions/runs/48554677701
+- Commit: `b7e5a698531b946500905c0c974ae1b08b180bb5`
+- GitHub-hosted result: **96 passed**, **88% total coverage**, compile step passed.
 
 ## Integration pending
-The inspected `musa` branch does not contain `app/contracts.py` or Person 1's real HistoryReader. Real shared-contract integration, full team suite, and API-level Night 0 replay must happen after those files are available. No Person 1/2/4 source files were edited.
+The inspected `musa` branch contains no `app/contracts.py` or real Person 1 HistoryReader module. The exact HistoryReader Protocol in the Execution Handbook is followed, and the tests use a fake reader. Person 1 must provide/publish the shared contract and reader implementation before integration tests can be completed. Person 2's compiler and Person 4's ledger are not required for this isolated feature-engine acceptance suite; full team integration later depends on their published modules.
 
-## Next commands
+## Commands
 ```bash
 python -m pip install pytest pytest-cov
 python -m compileall -q app tests
