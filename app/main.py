@@ -34,8 +34,11 @@ def create_app(services: SessionServices | None = None) -> FastAPI:
     @app.post("/decide")
     async def decide(request: Request) -> JSONResponse:
         try:
-            async with asyncio.timeout(7.9):
-                status, body = await registry.submit(parse_event(await request.body()))
+            deadline = asyncio.get_running_loop().time() + 7.9
+            async with asyncio.timeout_at(deadline):
+                status, body = await registry.submit(
+                    parse_event(await request.body()), request_deadline=deadline,
+                )
         except ValidationError as error:
             return JSONResponse({"error": error.code}, status_code=400)
         except TimeoutError:

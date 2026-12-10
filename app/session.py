@@ -5,14 +5,18 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 
 from .contracts import (
-    AckResponse, CompilationError, CompiledRuleset, Event, HistoryWriter, RawRuleset,
+    AckResponse, CompilationError, CompiledRuleset, DecisionBody, Event, HistoryWriter, RawRuleset,
     Response, RuleResult, SessionServices, SessionState, ValidatedDelivery, ValidationError,
 )
-from .sequencer import CachedResponse, PendingDelivery, Sequencer, same_payload
+from .sequencer import CachedResponse, PendingDelivery, Sequencer, payload_key
 from .validation import validate_accounts
 
 _COMPILE_BUDGET_SECONDS = 7.7
 _DELIVERY_BUDGET_SECONDS = 7.8
+
+
+class _DeliveryExpired(TimeoutError):
+    pass
 
 
 def _ack() -> AckResponse:
@@ -27,13 +31,16 @@ class SessionActor:
     sequencer: Sequencer = field(default_factory=Sequencer)
     failure: Exception | None = field(default=None, init=False)
 
-    async def submit(self, delivery: ValidatedDelivery) -> Response:
+    async def submit(
+        self, delivery: ValidatedDelivery, *, request_deadline: float | None = None,
+    ) -> Response:
         """Submit or replay a delivery for this session."""
         seq = delivery.event["seq"]
         queue = self.sequencer
+        key = payload_key(delivery.payload)
         cached = queue.responses.get(seq)
         if cached is not None:
-            if not same_payload(cached.payload, delivery.payload):
+            if cached.payload_key != key:
                 return 409, {"error": "PAYLOAD_MISMATCH"}
             return deepcopy(cached.response)
 
@@ -49,15 +56,19 @@ class SessionActor:
                 raise RuntimeError("session processing failed") from self.failure
             admitted_at = loop.time()
             deadline = admitted_at + _DELIVERY_BUDGET_SECONDS
+            if request_deadline is not None:
+                if admitted_at >= request_deadline:
+                    raise TimeoutError
+                deadline = min(deadline, request_deadline)
             pending = PendingDelivery(
-                deepcopy(delivery), loop.create_future(), deadline,
-                min(deadline, admitted_at + _COMPILE_BUDGET_SECONDS),
+                deepcopy(delivery.event), loop.create_future(), deadline,
+                min(deadline - 0.01, admitted_at + _COMPILE_BUDGET_SECONDS), key,
             )
             queue.pending[seq] = pending
             queue.wakeup.set()
             if queue.processor is None:
                 queue.processor = asyncio.create_task(self._drain())
-        elif not same_payload(pending.delivery.payload, delivery.payload):
+        elif pending.payload_key != key:
             return 409, {"error": "PAYLOAD_MISMATCH"}
         return deepcopy(await asyncio.shield(pending.completion))
 
@@ -71,16 +82,21 @@ class SessionActor:
                     seq = await queue.wait_for_seq(seq, self.state.config["gap_timeout_ms"])
                     self.state.next_seq = seq
                 pending = queue.pending[seq]
-                if loop.time() >= pending.deadline:
+                try:
+                    if loop.time() >= pending.deadline:
+                        raise _DeliveryExpired
+                    response, rules = await self._process(pending)
+                except _DeliveryExpired:
                     # An expired delivery never enters the pipeline or history.
                     self.state.next_seq = seq + 1
                     del queue.pending[seq]
                     pending.completion.set_exception(TimeoutError())
                     pending.completion.exception()
                     continue
-                response = await self._process(pending)
-                saved = CachedResponse(pending.delivery.payload, deepcopy(response))
-                self.history.append(pending.delivery.event)
+                saved = CachedResponse(pending.payload_key, deepcopy(response))
+                self.history.append(pending.event)
+                if rules is not None:
+                    self.state.rules = rules
                 queue.responses[seq] = saved
                 self.state.next_seq = seq + 1
                 del queue.pending[seq]
@@ -100,28 +116,48 @@ class SessionActor:
         finally:
             queue.processor = None
 
-    async def _process(self, pending: PendingDelivery) -> Response:
-        event = pending.delivery.event
+    async def _process(self, pending: PendingDelivery) -> tuple[Response, CompiledRuleset | None]:
+        event = pending.event
         match event["type"]:
             case "SESSION_START":
-                return await self._activate(event["config"]["rules"], pending.compile_deadline)
+                raw = event["config"]["rules"]
             case "RULES_UPDATE":
-                return await self._activate(event["rules"], pending.compile_deadline)
+                raw = event["rules"]
             case "SESSION_END":
-                return 200, _ack()
+                return (200, _ack()), None
             case _:
-                return 200, self.services.process_event(event, self.state, self._decide_rules)
+                body: DecisionBody = self.services.process_event(event, self.state, self._decide_rules)
+                return (200, body), None
+        rules = await self._compile(raw, pending.compile_deadline)
+        if asyncio.get_running_loop().time() >= pending.deadline:
+            raise _DeliveryExpired
+        if rules is None:
+            return (422, {"error": "COMPILATION_FAILED"}), None
+        return (200, _ack()), rules
 
-    async def _activate(self, raw: RawRuleset, deadline: float) -> Response:
+    async def _compile(self, raw: RawRuleset, deadline: float) -> CompiledRuleset | None:
+        loop = asyncio.get_running_loop()
+        if loop.time() >= deadline:
+            return None
+
+        async def invoke_compiler() -> CompiledRuleset:
+            return await self.services.compile_ruleset(deepcopy(raw))
+
+        task = asyncio.create_task(invoke_compiler())
         try:
-            if asyncio.get_running_loop().time() >= deadline:
-                raise TimeoutError
-            async with asyncio.timeout_at(deadline):
-                rules = await self.services.compile_ruleset(deepcopy(raw))
+            while not task.done() and (remaining := deadline - loop.time()) > 0:
+                await asyncio.wait({task}, timeout=remaining)
+            if task.cancelled() or loop.time() >= deadline:
+                return None
+            return task.result()
         except (CompilationError, TimeoutError):
-            return 422, {"error": "COMPILATION_FAILED"}
-        self.state.rules = rules
-        return 200, _ack()
+            return None
+        finally:
+            if not task.done():
+                task.cancel()
+                task.add_done_callback(_consume_compile_result)
+            else:
+                _consume_compile_result(task)
 
     def _decide_rules(self, event: Event) -> RuleResult:
         rules = self.state.rules
@@ -135,7 +171,9 @@ class SessionRegistry:
     services: SessionServices
     actors: dict[str, SessionActor] = field(default_factory=dict, init=False)
 
-    async def submit(self, delivery: ValidatedDelivery) -> Response:
+    async def submit(
+        self, delivery: ValidatedDelivery, *, request_deadline: float | None = None,
+    ) -> Response:
         """Route a validated delivery to its session and await its response."""
         event = delivery.event
         session_id = event["session_id"]
@@ -143,6 +181,8 @@ class SessionRegistry:
         if actor is None:
             if event["type"] != "SESSION_START":
                 return 400, {"error": "UNKNOWN_SESSION"}
+            if request_deadline is not None and asyncio.get_running_loop().time() >= request_deadline:
+                raise TimeoutError
             config = deepcopy(event["config"])
             raw = config["rules"]
             history = self.services.new_history()
@@ -151,9 +191,16 @@ class SessionRegistry:
                 CompiledRuleset(raw["version"], deepcopy(raw["default"]), []),
                 self.services.init_ledger(config),
             )
+            if request_deadline is not None and asyncio.get_running_loop().time() >= request_deadline:
+                raise TimeoutError
             actor = self.actors[session_id] = SessionActor(state, history, self.services)
         try:
             validate_accounts(event, actor.state.config)
         except ValidationError as error:
             return 400, {"error": error.code}
-        return await actor.submit(delivery)
+        return await actor.submit(delivery, request_deadline=request_deadline)
+
+
+def _consume_compile_result(task: asyncio.Future) -> None:
+    if not task.cancelled():
+        task.exception()

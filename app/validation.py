@@ -103,6 +103,8 @@ def parse_event(body: bytes) -> ValidatedDelivery:
             body.decode("utf-8"), object_pairs_hook=_json_object,
             parse_float=_json_float, parse_constant=_json_float,
         )
+        # Escaped lone surrogates parse successfully but cannot be sent as UTF-8.
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
     except (ValueError, RecursionError) as error:
         raise ValidationError("MALFORMED_JSON") from error
     if not isinstance(payload, dict):
