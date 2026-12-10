@@ -11,6 +11,7 @@ from app.aggregations import (
 )
 from app.feature_registry import CURRENT_INCLUSIVE_FEATURES, FEATURES, validate_registry
 from app.features import compute_feature, compute_features
+from app.history import HistoryStore
 
 BASE = datetime(2026, 12, 10, 12, 0, tzinfo=timezone(timedelta(hours=6)))
 
@@ -583,3 +584,129 @@ def test_every_bounded_feature_includes_current_timestamp_edge_and_excludes_futu
         result = compute_feature(name, current, FakeHistory([at_right_edge, after_right_edge]))
         expected = 13 if spec.aggregate in {"sum", "max"} else 1
         assert result == expected, f"Right-edge/future filtering mismatch for {name}: {result!r}"
+
+
+# Integration tests against Person 1's concrete HistoryStore.
+def _set_group(row, key, value):
+    if "." in key:
+        parent, child = key.split(".", 1)
+        row.setdefault(parent, {})[child] = value
+    else:
+        row[key] = value
+
+
+def test_all_49_features_run_against_actual_history_store():
+    assert len(FEATURES) == 49
+    for name, spec in FEATURES.items():
+        store = HistoryStore()
+        kind = sorted(spec.event_types)[0]
+        row = event(kind, seq=1, ts=stamp(-4), amount=17, agent_id="AG-1",
+                    memo="history", method="SMS_OTP", new_device_id="D-NEW",
+                    success=False)
+        _set_group(row, spec.key, dotted_get(event("SESSION_END"), spec.key))
+        if name == "f.dev_big_60m":
+            row["amount"] = 10000
+        if name == "f.small_card_10m":
+            row["amount"] = 100
+        if name == "f.mins_since_login":
+            row["success"] = True
+        store.append(row)
+        current = event("SESSION_END", ts=stamp())
+        actual = compute_feature(name, current, store)
+        if spec.aggregate == "count":
+            expected = 1
+        elif spec.aggregate == "sum":
+            expected = row["amount"]
+        elif spec.aggregate == "max":
+            expected = row["amount"]
+        elif spec.aggregate == "distinct":
+            expected = 1
+        elif spec.aggregate == "latest":
+            expected = row.get(spec.value_path)
+        elif spec.aggregate == "minutes_since":
+            expected = 4
+        else:
+            raise AssertionError(f"Unexpected aggregate for {name}")
+        assert actual == expected, f"{name}: expected {expected!r}, got {actual!r}"
+
+
+def test_actual_history_store_includes_approved_held_and_declined_events():
+    store = HistoryStore()
+    for seq, decision, amount in (
+        (1, "APPROVE", 100), (2, "HOLD", 200), (3, "DECLINE", 300)
+    ):
+        store.append(event("TRANSFER", seq=seq, ts=stamp(-3 + seq),
+                           decision=decision, amount=amount))
+    current = event("LOGIN", ts=stamp())
+    assert compute_feature("f.out_count_30m", current, store) == 3
+    assert compute_feature("f.out_sum_30m", current, store) == 600
+
+
+def test_actual_history_store_keeps_pre_rules_update_history_visible():
+    store = HistoryStore()
+    store.append(event("TRANSFER", seq=1, ts=stamp(-5), amount=425))
+    store.append({"type": "RULES_UPDATE", "seq": 2, "ts": stamp(-2),
+                  "rules": {"version": "v2", "rules": []}})
+    current = event("LOGIN", seq=3, ts=stamp())
+    assert compute_feature("f.out_sum_30m", current, store) == 425
+    assert [row["type"] for row in store.query(
+        key="account_id", value="A1", types={"TRANSFER", "RULES_UPDATE"}
+    )] == ["TRANSFER", "RULES_UPDATE"]
+
+
+def test_all_six_current_inclusive_features_count_current_exactly_once():
+    expected = {
+        "f.agents_90m": 2,
+        "f.card_max_120m": 250,
+        "f.cp_senders_30m": 2,
+        "f.out_sum_30m_inc": 350,
+        "f.senders_15m": 2,
+        "f.senders_to_cp_60m": 2,
+    }
+    assert set(expected) == set(CURRENT_INCLUSIVE_FEATURES)
+    for name, expected_value in expected.items():
+        spec = FEATURES[name]
+        kind = sorted(spec.event_types)[0]
+        store = HistoryStore()
+        previous = event(kind, seq=1, ts=stamp(-2), amount=100,
+                         agent_id="AG-OLD", account_id="A2")
+        current = event(kind, seq=2, ts=stamp(), amount=250,
+                        agent_id="AG-NEW", account_id="A1")
+        _set_group(previous, spec.key, dotted_get(current, spec.key))
+        if name in {"f.cp_senders_30m", "f.senders_15m", "f.senders_to_cp_60m"}:
+            previous["account_id"] = "A2"
+            current["account_id"] = "A1"
+        store.append(previous)
+        assert compute_feature(name, current, store) == expected_value, name
+        assert [row["seq"] for row in store.query(
+            key=spec.key, value=dotted_get(current, spec.key),
+            types=set(spec.event_types)
+        )] == [1], "HistoryStore must expose earlier rows only; current is added once by Person 3"
+
+
+def test_distinct_aggregation_scales_to_large_history():
+    import time
+    values = [f"sender-{i}" for i in range(20000)]
+    values.extend(values[:2000])
+    started = time.perf_counter()
+    result = distinct_values(values)
+    elapsed = time.perf_counter() - started
+    assert len(result) == 20000
+    assert result[:3] == ["sender-0", "sender-1", "sender-2"]
+    assert elapsed < 2.0, f"distinct aggregation unexpectedly slow: {elapsed:.3f}s"
+
+
+def test_distinct_optimization_preserves_json_numeric_and_boolean_equality():
+    assert distinct_values([1, 1.0, True, False, 0, 0.0, None, MISSING]) == [1, True, False, 0]
+    assert distinct_values([{"a": 1, "b": [2]}, {"b": [2.0], "a": 1.0}]) == [
+        {"a": 1, "b": [2]}
+    ]
+
+
+def test_sum_preserves_exact_large_integer_arithmetic():
+    huge = 2**60 + 1
+    store = HistoryStore()
+    store.append(event("TRANSFER", seq=1, ts=stamp(-1), amount=huge))
+    store.append(event("TRANSFER", seq=2, ts=stamp(-1), amount=2))
+    assert compute_feature("f.out_sum_30m", event("LOGIN"), store) == huge + 2
+    assert isinstance(compute_feature("f.out_sum_30m", event("LOGIN"), store), int)
