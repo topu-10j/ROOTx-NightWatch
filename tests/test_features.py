@@ -501,3 +501,57 @@ def test_every_feature_returns_missing_when_its_current_group_key_is_missing():
         else:
             current.pop(spec.key, None)
         assert compute_feature(name, current, FakeHistory()) is None, name
+
+
+def test_special_predicates_match_official_thresholds_and_exact_booleans():
+    # >= 10,000 is inclusive; a boolean is not a numeric amount.
+    device_rows = [
+        event("TRANSFER", seq=1, device_id="D1", amount=9999),
+        event("TRANSFER", seq=2, device_id="D1", amount=10000),
+        event("MFS_CASHOUT", seq=3, device_id="D1", amount=10001),
+        event("TRANSFER", seq=4, device_id="D1", amount=True),
+    ]
+    assert compute_feature("f.dev_big_60m", event("LOGIN", device_id="D1"), FakeHistory(device_rows)) == 2
+
+    login_rows = [
+        event("LOGIN", seq=1, device_id="D1", customer={"id": "C1"}, success=False),
+        event("LOGIN", seq=2, device_id="D1", customer={"id": "C1"}, success=0),
+        event("LOGIN", seq=3, device_id="D1", customer={"id": "C1"}, success=None),
+        event("LOGIN", seq=4, device_id="D1", customer={"id": "C1"}, success=True),
+    ]
+    h = FakeHistory(login_rows)
+    assert compute_feature("f.dev_fail_30m", event("LOGIN", device_id="D1"), h) == 1
+    assert compute_feature("f.failed_logins_60m", event("TRANSFER"), h) == 1
+    assert compute_feature("f.mins_since_fail", event("TRANSFER"), h) == 0
+    assert compute_feature("f.mins_since_login", event("TRANSFER"), h) == 0
+
+    card_rows = [
+        event("CARD_TXN", seq=1, card_id="CARD-1", amount=100),
+        event("CARD_TXN", seq=2, card_id="CARD-1", amount=101),
+        event("CARD_TXN", seq=3, card_id="CARD-1", amount=True),
+    ]
+    assert compute_feature("f.small_card_10m", event("LOGIN", card_id="CARD-1"), FakeHistory(card_rows)) == 1
+
+
+def test_out_new_sum_skips_non_new_payees_and_missing_or_boolean_amounts():
+    rows = [
+        event("TRANSFER", seq=1, amount=100, counterparty={"account_id": "P1", "first_seen": None}),
+        event("TRANSFER", seq=2, amount=200, counterparty={"account_id": "P2", "first_seen": "2026-01-01"}),
+        event("TRANSFER", seq=3, amount=300, counterparty={"account_id": "P3"}),
+        event("TRANSFER", seq=4, amount=True, counterparty={"account_id": "P4", "first_seen": None}),
+    ]
+    no_amount = event("TRANSFER", seq=5, counterparty={"account_id": "P5", "first_seen": None})
+    no_amount.pop("amount")
+    rows.append(no_amount)
+    assert compute_feature("f.out_new_sum_90m", event("LOGIN"), FakeHistory(rows)) == 400
+
+
+def test_all_accepted_historical_decisions_count_regardless_of_verdict():
+    rows = [
+        event("TRANSFER", seq=1, amount=10, decision="APPROVE"),
+        event("TRANSFER", seq=2, amount=20, decision="HOLD"),
+        event("TRANSFER", seq=3, amount=30, decision="DECLINE"),
+    ]
+    # HistoryReader exposes accepted history, regardless of the earlier decision.
+    assert compute_feature("f.out_sum_30m", event("LOGIN"), FakeHistory(rows)) == 60
+    assert compute_feature("f.out_count_30m", event("LOGIN"), FakeHistory(rows)) == 3
