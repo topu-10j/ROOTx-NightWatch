@@ -62,16 +62,63 @@ def _parse_scalar(raw_val: str) -> Any:
 
 def _parse_list_items(raw_list: str, literals: list[str]) -> list[Any]:
     inner = raw_list.strip()
-    if inner.startswith("[") and inner.endswith("]"):
-        inner = inner[1:-1]
-    elif inner.startswith("(") and inner.endswith(")"):
+    if (inner.startswith("[") and inner.endswith("]")) or (inner.startswith("(") and inner.endswith(")")):
         inner = inner[1:-1]
     parts = [p.strip() for p in re.split(r",|\bor\b", inner, flags=re.IGNORECASE) if p.strip()]
     return [_restore_literal(p, literals) for p in parts]
 
 
+def _split_top_level(expr: str, sep_word: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    i = 0
+    start = 0
+    low = expr.lower()
+    sep_len = len(sep_word)
+
+    while i < len(expr):
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and low.startswith(sep_word, i):
+            before_ok = i == 0 or not (low[i - 1].isalnum() or low[i - 1] == "_")
+            after_pos = i + sep_len
+            after_ok = after_pos >= len(low) or not (low[after_pos].isalnum() or low[after_pos] == "_")
+            if before_ok and after_ok:
+                parts.append(expr[start:i].strip())
+                i = after_pos
+                start = i
+                continue
+        i += 1
+
+    parts.append(expr[start:].strip())
+    return [p for p in parts if p]
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        wraps_all = True
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
 def _extract_outcome(text_norm: str) -> tuple[str, str, bool]:
-    # Strip time window tokens like "30m" or "60m" before checking outcome keywords
+    # Ignore window tokens like "30m" or "60m" so "m" never collides with keywords
     cleaned_for_outcome = re.sub(r"\b\d+\s*m\b", " ", text_norm)
 
     decision: str | None = None
@@ -98,28 +145,40 @@ def _extract_outcome(text_norm: str) -> tuple[str, str, bool]:
 
 
 def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
-    s = clause.strip()
+    s = _strip_outer_parens(clause)
     low = s.lower()
 
-    if not s or low in ("empty", "none", "true", "always"):
+    if not s or low in ("empty all", "empty_all", "empty", "none", "true", "always"):
         return {"op": "all", "clauses": []}
-    if low in ("false", "never"):
+    if low in ("empty any", "empty_any", "false", "never"):
         return {"op": "any", "clauses": []}
 
     # Negation wrapper: "not <expr>"
-    m_not = re.match(r"^not\s+(.+)$", low)
+    m_not = re.match(r"^not\s+(.+)$", s, flags=re.IGNORECASE)
     if m_not:
         return {"op": "not", "child": _parse_condition_clause(m_not.group(1), literals)}
 
-    # Group wrappers: "all of (...)" / "any of (...)"
-    m_group = re.match(r"^(all|any)(?:\s+of)?\s*[:(]?\s*(.+?)\s*\)?$", low)
-    if m_group and (" and " in low or " or " in low or "," in low or "__qlit_" in low):
-        grp_op = m_group.group(1)
-        body = m_group.group(2)
-        sep = r"\s+and\s+" if grp_op == "all" else r"\s+or\s+"
-        if re.search(sep, body):
-            sub_parts = [p.strip() for p in re.split(sep, body) if p.strip()]
+    # Explicit group header: "all of: ..." / "any of: ..."
+    m_hdr = re.match(r"^(all|any)(?:\s+of)?\s*[:(]\s*(.+?)\s*\)?$", s, flags=re.IGNORECASE)
+    if m_hdr:
+        grp_op = m_hdr.group(1).lower()
+        body = _strip_outer_parens(m_hdr.group(2))
+        if not body or body.lower() in ("empty", "none"):
+            return {"op": grp_op, "clauses": []}
+        sep_word = "and" if grp_op == "all" else "or"
+        sub_parts = _split_top_level(body, sep_word)
+        if len(sub_parts) > 1:
             return {"op": grp_op, "clauses": [_parse_condition_clause(p, literals) for p in sub_parts]}
+        return {"op": grp_op, "clauses": [_parse_condition_clause(body, literals)]}
+
+    # Top-level boolean combinators: "or" first (lower precedence), then "and"
+    or_parts = _split_top_level(s, "or")
+    if len(or_parts) > 1:
+        return {"op": "any", "clauses": [_parse_condition_clause(p, literals) for p in or_parts]}
+
+    and_parts = _split_top_level(s, "and")
+    if len(and_parts) > 1:
+        return {"op": "all", "clauses": [_parse_condition_clause(p, literals) for p in and_parts]}
 
     # is_missing
     m_missing = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+missing|missing)$", low)
@@ -185,7 +244,6 @@ def _compile_single_rule(raw_rule: Any, index: int) -> CompiledRule:
     if not isinstance(stop, bool):
         raise CompilationError(f"Rule {rule_id!r} has invalid 'stop' flag")
 
-    # If structured AST is already supplied, validate shape minimally
     if isinstance(raw_rule.get("when"), dict) and isinstance(raw_rule.get("then"), dict):
         return CompiledRule(
             id=rule_id.strip(),
@@ -205,12 +263,10 @@ def _compile_single_rule(raw_rule: Any, index: int) -> CompiledRule:
 
     decision, reason, freeze = _extract_outcome(norm)
 
-    # Support both outcome-first ("decline if ...") and outcome-last ("if ... then decline")
     cond_part = norm
     if re.search(r"\b(?:if|when)\b", norm):
         parts = re.split(r"\b(?:if|when)\b", norm, maxsplit=1)
         after_if = parts[1].strip()
-        # Trim trailing outcome clause if outcome-last
         after_if = re.split(r"\b(?:then\s+)?(?:decline|hold|approve)\b", after_if, maxsplit=1)[0].strip()
         after_if = re.sub(r"[,;]+$", "", after_if).strip()
         cond_part = after_if
@@ -276,6 +332,7 @@ async def compile_ruleset(
             if hasattr(fallback_res, "__await__"):
                 fallback_res = await fallback_res  # type: ignore[misc]
             if isinstance(fallback_res, CompiledRuleset):
+                validate_ruleset(fallback_res)
                 _CACHE[cache_key] = fallback_res
                 return fallback_res
         raise primary_err

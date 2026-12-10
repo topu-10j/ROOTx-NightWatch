@@ -175,3 +175,42 @@ def test_referenced_facts_includes_after_stop_and_excludes_event_from_result_fac
     assert res.freeze is False
     assert "event.amount" not in res.facts
     assert res.facts == {"f.out_sum_30m": 600}
+
+
+def test_nested_groups_empty_groups_and_priority_tie_order() -> None:
+    raw = {
+        "version": "2026.2",
+        "default": {"decision": "APPROVE", "reason": "DEFAULT_OK"},
+        "rules": [
+            {
+                "id": "R-TIE-B",
+                "priority": 10,
+                "enabled": True,
+                "text": "HOLD if (f.out_sum_30m > 100 and not txn.geo_is_home) or f.failed_logins_30m >= 3",
+            },
+            {
+                "id": "R-TIE-A",
+                "priority": 10,
+                "enabled": True,
+                "text": "DECLINE freeze reason FRAUD_RING if empty all",
+            },
+            {
+                "id": "R-EMPTY-ANY",
+                "priority": 20,
+                "enabled": True,
+                "text": "HOLD if empty any",
+            },
+        ],
+    }
+    compiled = asyncio.run(compile_ruleset(raw))
+    assert eval_ast(compiled.rules[1].when, {}) is True
+    assert eval_ast(compiled.rules[2].when, {}) is False
+
+    res = evaluate(
+        compiled,
+        {"f.out_sum_30m": 250, "txn.geo_is_home": False, "f.failed_logins_30m": 0},
+    )
+    assert res.matched_rules == ["R-TIE-A", "R-TIE-B"]
+    assert res.decision == "DECLINE"
+    assert res.freeze is True
+    assert res.reason_codes == ["FRAUD_RING", "OUT_SUM_30M"]
