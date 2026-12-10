@@ -17,27 +17,35 @@ _SEVERITY_RANK: dict[str, int] = {
 def _collect_node_facts(node: Any, out: set[str]) -> None:
     if not isinstance(node, dict):
         return
+
+    # Official Rule Language group shapes.
+    if "all" in node or "any" in node:
+        for child in node.get("all", node.get("any", [])):
+            _collect_node_facts(child, out)
+        return
+    if "not" in node:
+        _collect_node_facts(node["not"], out)
+        return
+
+    # Retain support for the older tagged AST representation.
     op = node.get("op")
     if op in ("all", "any"):
-        clauses = node.get("clauses")
-        if not isinstance(clauses, list):
-            clauses = node.get(op, [])
-        for child in clauses:
-            _collect_node_facts(child, out)
-    elif op == "not":
-        child = node.get("child") if "child" in node else node.get("not")
-        _collect_node_facts(child, out)
-    elif op in ("is_missing", "in", "not_in", "contains_any"):
-        fact = node.get("fact")
-        if isinstance(fact, str) and fact:
-            out.add(fact)
-    elif op in ("eq", "neq", "gt", "gte", "lt", "lte"):
-        fact = node.get("fact")
-        if isinstance(fact, str) and fact:
-            out.add(fact)
-        left = node.get("left")
-        if isinstance(left, dict) and isinstance(left.get("fact"), str) and left["fact"]:
-            out.add(left["fact"])
+        clauses = node.get("clauses", node.get(op, []))
+        if isinstance(clauses, list):
+            for child in clauses:
+                _collect_node_facts(child, out)
+        return
+    if op == "not":
+        _collect_node_facts(node.get("child", node.get("not")), out)
+        return
+
+    fact = node.get("fact")
+    if isinstance(fact, str) and fact:
+        out.add(fact)
+        return
+    left = node.get("left")
+    if isinstance(left, dict) and isinstance(left.get("fact"), str) and left["fact"]:
+        out.add(left["fact"])
 
 
 def referenced_facts(rules: CompiledRuleset) -> set[str]:
@@ -52,7 +60,7 @@ def aggregate_matched_decisions(
     matched: list[CompiledRule],
     default: dict[str, Any],
 ) -> tuple[str, list[str], bool]:
-    """Provisional decision aggregator (DECLINE > HOLD > APPROVE, first-seen reasons)."""
+    """Aggregate matched outcomes: DECLINE > HOLD > APPROVE, first-seen reasons."""
     if not matched:
         default_decision = str(default.get("decision", "APPROVE"))
         default_reason = default.get("reason")
@@ -60,8 +68,8 @@ def aggregate_matched_decisions(
         return default_decision, reasons, False
 
     best_decision = max(
-        (str(r.then.get("decision", "APPROVE")) for r in matched),
-        key=lambda d: _SEVERITY_RANK.get(d, 0),
+        (str(rule.then.get("decision", "APPROVE")) for rule in matched),
+        key=lambda decision: _SEVERITY_RANK.get(decision, 0),
     )
 
     reasons: list[str] = []
@@ -69,9 +77,8 @@ def aggregate_matched_decisions(
     freeze = False
 
     for rule in matched:
-        dec = str(rule.then.get("decision", "APPROVE"))
-        r_freeze = bool(rule.then.get("freeze", False))
-        if dec == "DECLINE" and r_freeze:
+        decision = str(rule.then.get("decision", "APPROVE"))
+        if decision == "DECLINE" and rule.then.get("freeze", False) is True:
             freeze = True
         reason = rule.then.get("reason")
         if isinstance(reason, str) and reason and reason not in seen_reasons:
@@ -84,16 +91,17 @@ def aggregate_matched_decisions(
 def evaluate(rules: CompiledRuleset, facts: dict[str, FactValue]) -> RuleResult:
     validate_ruleset(rules)
 
+    # Collect references from every enabled rule before applying stop semantics.
     all_enabled_refs = referenced_facts(rules)
     filtered_facts: dict[str, FactValue] = {
-        k: v
-        for k, v in facts.items()
-        if k in all_enabled_refs and not k.startswith("event.")
+        key: value
+        for key, value in facts.items()
+        if key in all_enabled_refs and not key.startswith("event.")
     }
 
     ordered_rules = sorted(
-        (r for r in rules.rules if r.enabled),
-        key=lambda r: (r.priority, r.id),
+        (rule for rule in rules.rules if rule.enabled),
+        key=lambda rule: (rule.priority, rule.id),
     )
 
     matched_rules: list[str] = []

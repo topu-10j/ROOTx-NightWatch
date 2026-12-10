@@ -21,12 +21,15 @@ def _strict_eq(a: Any, b: Any) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a is b
     if _is_number(a) and _is_number(b):
-        return a == b  # Python int/float comparison is exact, no float() coercion
-    return type(a) is type(b) and a == b  # strings: exact, no normalization
+        # Python compares int/float without coercing the integer to a float first.
+        return a == b
+    return type(a) is type(b) and a == b
 
 
 def _normalize_text(val: str) -> str:
-    return unicodedata.normalize("NFC", val).lower()
+    # NFC makes canonically equivalent Unicode strings comparable; casefold is
+    # the Unicode-aware operation intended for case-insensitive matching.
+    return unicodedata.normalize("NFC", val).casefold()
 
 
 def _extract_fact_name(node: dict[str, Any]) -> str | None:
@@ -92,7 +95,6 @@ def eval_leaf(node: dict[str, Any], facts: dict[str, FactValue]) -> bool:
         matched = any(_strict_eq(lhs, item) for item in values)
         return matched if op == "in" else not matched
 
-    # contains_any
     if not isinstance(lhs, str):
         return False
     values = _list_values(node)
@@ -107,16 +109,16 @@ def eval_leaf(node: dict[str, Any], facts: dict[str, FactValue]) -> bool:
 
 def eval_ast(node: dict[str, Any], facts: dict[str, FactValue]) -> bool:
     # Official shapes: {"all": [...]}, {"any": [...]}, {"not": cond}, leaf.
-    # Legacy {"op": "all", "clauses": [...]} is still accepted.
+    # Legacy {"op": "all", "clauses": [...]} remains accepted for compatibility.
     if "all" in node or node.get("op") == "all":
         clauses = node.get("all", node.get("clauses", []))
-        return all(eval_ast(c, facts) for c in clauses)
+        return isinstance(clauses, list) and all(eval_ast(c, facts) for c in clauses)
     if "any" in node or node.get("op") == "any":
         clauses = node.get("any", node.get("clauses", []))
-        return any(eval_ast(c, facts) for c in clauses)
+        return isinstance(clauses, list) and any(eval_ast(c, facts) for c in clauses)
     if "not" in node or node.get("op") == "not":
         child = node["not"] if "not" in node else node.get("child")
-        if child is None:
+        if not isinstance(child, dict):
             return False
         return not eval_ast(child, facts)
     return eval_leaf(node, facts)
