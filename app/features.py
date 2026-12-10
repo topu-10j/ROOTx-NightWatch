@@ -1,28 +1,17 @@
 """HistoryReader-backed implementation of Night Watch historical features."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from typing import Any, Protocol
+from datetime import timedelta
+from typing import Any
 
 from .aggregations import (
     MISSING, aggregate_events, dotted_get, parse_timestamp,
     strict_json_equal, within_inclusive_window,
 )
+from .contracts import Event, HistoryReader
 from .feature_registry import FEATURES, FeatureSpec
 
-Event = dict[str, Any]
 FactValue = Any
-
-
-class HistoryReader(Protocol):
-    """Frozen Person 1 contract; repeated here only as a typing protocol."""
-
-    def query(
-        self, *, key: str, value: Any, types: set[str],
-        since: datetime | None = None, until: datetime | None = None,
-    ) -> list[Event]: ...
-
-    def by_seq(self, seq: int) -> Event | None: ...
 
 
 def _query_history(spec: FeatureSpec, event: Event, history: HistoryReader, group_value: Any) -> list[Event]:
