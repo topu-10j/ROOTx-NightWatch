@@ -519,65 +519,39 @@ def test_night0_exact_ast_hold_account_takeover_and_frozen_condition():
     assert isinstance(cond, MappingProxyType)
     assert cond["fact"] == "f.failed_logins_30m"
 
-    def _collect_rules_from_obj(obj, out, prefix="N0"):
-        if isinstance(obj, dict):
-            if isinstance(obj.get("rules"), list):
-                for i, r in enumerate(obj["rules"]):
-                    if isinstance(r, dict) and ("text" in r or "when" in r):
-                        item = dict(r)
-                        item.setdefault("id", f"{prefix}-R{i+1}")
-                        item.setdefault("priority", (i + 1) * 10)
-                        item.setdefault("enabled", True)
-                        out.append(item)
-            for k, v in obj.items():
-                if k != "rules":
-                    _collect_rules_from_obj(v, out, f"{prefix}-{k[:6]}")
-        elif isinstance(obj, list):
-            for i, item in enumerate(obj):
-                _collect_rules_from_obj(item, out, f"{prefix}-{i}")
+    def _extract_rulesets_from_night0(data: dict):
+        rulesets = []
+        for idx, d in enumerate(data.get("deliveries", [])):
+            if not isinstance(d, dict):
+                continue
+            ev = d.get("event")
+            if not isinstance(ev, dict):
+                continue
+            cfg = ev.get("config")
+            rules_block = None
+            if isinstance(cfg, dict) and isinstance(cfg.get("rules"), dict):
+                rules_block = cfg["rules"]
+            elif isinstance(ev.get("rules"), dict):
+                rules_block = ev["rules"]
+            if isinstance(rules_block, dict) and isinstance(rules_block.get("rules"), list):
+                rulesets.append({
+                    "version": str(rules_block.get("version") or data.get("version") or "1.0"),
+                    "default": rules_block.get("default") or {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": rules_block["rules"],
+                })
+        return rulesets
 
     async def _run():
         fixture_path = Path("fixtures/night_0.json")
         data = json.loads(fixture_path.read_text(encoding="utf-8"))
-        assert isinstance(data, dict) and isinstance(data.get("deliveries"), list)
-        assert len(data["deliveries"]) >= 1
+        rulesets = _extract_rulesets_from_night0(data)
+        assert len(rulesets) >= 1
 
-        raw_rules = []
-        _collect_rules_from_obj(data.get("deliveries"), raw_rules, "N0-DELIV")
-
-        # Fallback if deliveries only contain event/body text rather than structured rule dicts
-        if not raw_rules:
-            for idx, d in enumerate(data["deliveries"]):
-                if not isinstance(d, dict):
-                    continue
-                body = d.get("body")
-                ev_name = str(d.get("event") or f"EV-{idx+1}")
-                if isinstance(body, str) and body.strip():
-                    raw_rules.append({
-                        "id": f"N0-{idx+1}",
-                        "priority": (idx + 1) * 10,
-                        "enabled": True,
-                        "text": body.strip(),
-                        "event": ev_name,
-                    })
-                elif isinstance(body, dict):
-                    txt = body.get("text") or body.get("rule") or body.get("description")
-                    if isinstance(txt, str) and txt.strip():
-                        raw_rules.append({
-                            "id": f"N0-{idx+1}",
-                            "priority": (idx + 1) * 10,
-                            "enabled": True,
-                            "text": txt.strip(),
-                        })
-
-        assert len(raw_rules) >= 1
-        compiled = await compile_ruleset({
-            "version": str(data.get("version", "1.0")),
-            "default": {"decision": "APPROVE", "reason": "NONE"},
-            "rules": raw_rules,
-        })
-        assert len(compiled.rules) >= 1
-        for r in compiled.rules:
-            assert isinstance(r.when, dict)
+        for rs in rulesets:
+            compiled = await compile_ruleset(rs)
+            assert len(compiled.rules) >= 1
+            for r in compiled.rules:
+                assert isinstance(r.when, dict)
+                assert isinstance(r.then, dict)
 
     asyncio.run(_run())
