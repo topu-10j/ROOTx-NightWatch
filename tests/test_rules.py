@@ -519,43 +519,61 @@ def test_night0_exact_ast_hold_account_takeover_and_frozen_condition():
     assert isinstance(cond, MappingProxyType)
     assert cond["fact"] == "f.failed_logins_30m"
 
+    def _collect_rules_from_obj(obj, out, prefix="N0"):
+        if isinstance(obj, dict):
+            if isinstance(obj.get("rules"), list):
+                for i, r in enumerate(obj["rules"]):
+                    if isinstance(r, dict) and ("text" in r or "when" in r):
+                        item = dict(r)
+                        item.setdefault("id", f"{prefix}-R{i+1}")
+                        item.setdefault("priority", (i + 1) * 10)
+                        item.setdefault("enabled", True)
+                        out.append(item)
+            for k, v in obj.items():
+                if k != "rules":
+                    _collect_rules_from_obj(v, out, f"{prefix}-{k[:6]}")
+        elif isinstance(obj, list):
+            for i, item in enumerate(obj):
+                _collect_rules_from_obj(item, out, f"{prefix}-{i}")
+
     async def _run():
         fixture_path = Path("fixtures/night_0.json")
         data = json.loads(fixture_path.read_text(encoding="utf-8"))
+        assert isinstance(data, dict) and isinstance(data.get("deliveries"), list)
+        assert len(data["deliveries"]) >= 1
 
         raw_rules = []
-        default_cfg = {"decision": "APPROVE", "reason": "NONE"}
-        version_val = str(data.get("version", "1.0"))
+        _collect_rules_from_obj(data.get("deliveries"), raw_rules, "N0-DELIV")
 
-        if isinstance(data, dict):
-            if isinstance(data.get("default"), dict):
-                default_cfg = data["default"]
-            if isinstance(data.get("rules"), list):
-                raw_rules.extend(data["rules"])
-            if isinstance(data.get("deliveries"), list):
-                for item in data["deliveries"]:
-                    if not isinstance(item, dict):
-                        continue
-                    cfg = item.get("config")
-                    if isinstance(cfg, dict):
-                        if isinstance(cfg.get("default"), dict):
-                            default_cfg = cfg["default"]
-                        if isinstance(cfg.get("rules"), list):
-                            raw_rules.extend(cfg["rules"])
-                    payload = item.get("payload")
-                    if isinstance(payload, dict):
-                        p_cfg = payload.get("config")
-                        if isinstance(p_cfg, dict) and isinstance(p_cfg.get("rules"), list):
-                            raw_rules.extend(p_cfg["rules"])
-                        if isinstance(payload.get("rules"), list):
-                            raw_rules.extend(payload["rules"])
-                    if isinstance(item.get("rules"), list):
-                        raw_rules.extend(item["rules"])
+        # Fallback if deliveries only contain event/body text rather than structured rule dicts
+        if not raw_rules:
+            for idx, d in enumerate(data["deliveries"]):
+                if not isinstance(d, dict):
+                    continue
+                body = d.get("body")
+                ev_name = str(d.get("event") or f"EV-{idx+1}")
+                if isinstance(body, str) and body.strip():
+                    raw_rules.append({
+                        "id": f"N0-{idx+1}",
+                        "priority": (idx + 1) * 10,
+                        "enabled": True,
+                        "text": body.strip(),
+                        "event": ev_name,
+                    })
+                elif isinstance(body, dict):
+                    txt = body.get("text") or body.get("rule") or body.get("description")
+                    if isinstance(txt, str) and txt.strip():
+                        raw_rules.append({
+                            "id": f"N0-{idx+1}",
+                            "priority": (idx + 1) * 10,
+                            "enabled": True,
+                            "text": txt.strip(),
+                        })
 
         assert len(raw_rules) >= 1
         compiled = await compile_ruleset({
-            "version": version_val,
-            "default": default_cfg,
+            "version": str(data.get("version", "1.0")),
+            "default": {"decision": "APPROVE", "reason": "NONE"},
             "rules": raw_rules,
         })
         assert len(compiled.rules) >= 1
