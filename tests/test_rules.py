@@ -275,3 +275,9 @@ def test_official_ast_shape():
     assert not eval_ast({"all": [t, f]}, facts)
     assert eval_ast({"any": [f, t]}, facts)
     assert eval_ast({"not": f}, facts)
+
+
+def test_validator_accepts_official_group_shapes():
+    from app.ast_validator import validate_ast_node
+    leaf = _leaf("x", "eq", 1)
+    validate_ast_node({"all": [leaf, {"any": [leaf]}, {"not": leaf}]})

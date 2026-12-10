@@ -45,6 +45,18 @@ def validate_ast_node(node: Any, *, depth: int = 0, max_depth: int = MAX_AST_DEP
     if not isinstance(node, dict):
         raise CompilationError("AST node must be a dict")
 
+    for key in ("all", "any"):
+        if key in node:
+            clauses = node[key]
+            if not isinstance(clauses, list):
+                raise CompilationError(f"Operator {key!r} requires a list")
+            for child in clauses:
+                validate_ast_node(child, depth=depth + 1, max_depth=max_depth)
+            return
+    if "not" in node:
+        validate_ast_node(node["not"], depth=depth + 1, max_depth=max_depth)
+        return
+
     op = node.get("op")
     if not isinstance(op, str) or not op:
         raise CompilationError("AST node missing valid string 'op'")
