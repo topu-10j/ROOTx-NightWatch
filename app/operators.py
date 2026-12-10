@@ -21,12 +21,14 @@ def _strict_eq(a: Any, b: Any) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a is b
     if _is_number(a) and _is_number(b):
-        return a == b  # Python int/float comparison is exact, no float() coercion
-    return type(a) is type(b) and a == b  # strings: exact, no normalization
+        return a == b  # Python compares int/float exactly without float() coercion
+    return type(a) is type(b) and a == b  # Exact, case-sensitive string equality
 
 
 def _normalize_text(val: str) -> str:
-    return unicodedata.normalize("NFC", val).lower()
+    # Canonical Unicode normalization plus Unicode-aware, case-insensitive matching.
+    folded = unicodedata.normalize("NFC", val).casefold()
+    return unicodedata.normalize("NFC", folded)
 
 
 def _extract_fact_name(node: dict[str, Any]) -> str | None:
@@ -92,7 +94,7 @@ def eval_leaf(node: dict[str, Any], facts: dict[str, FactValue]) -> bool:
         matched = any(_strict_eq(lhs, item) for item in values)
         return matched if op == "in" else not matched
 
-    # contains_any
+    # contains_any is defined only for a present string fact and a list of strings.
     if not isinstance(lhs, str):
         return False
     values = _list_values(node)
@@ -106,14 +108,14 @@ def eval_leaf(node: dict[str, Any], facts: dict[str, FactValue]) -> bool:
 
 
 def eval_ast(node: dict[str, Any], facts: dict[str, FactValue]) -> bool:
-    # Official shapes: {"all": [...]}, {"any": [...]}, {"not": cond}, leaf.
-    # Legacy {"op": "all", "clauses": [...]} is still accepted.
+    # Official Rule Language shapes: {"all": [...]}, {"any": [...]}, {"not": cond}.
+    # Legacy operator/clauses shapes remain accepted for existing compiled rules.
     if "all" in node or node.get("op") == "all":
         clauses = node.get("all", node.get("clauses", []))
-        return all(eval_ast(c, facts) for c in clauses)
+        return all(eval_ast(child, facts) for child in clauses)
     if "any" in node or node.get("op") == "any":
         clauses = node.get("any", node.get("clauses", []))
-        return any(eval_ast(c, facts) for c in clauses)
+        return any(eval_ast(child, facts) for child in clauses)
     if "not" in node or node.get("op") == "not":
         child = node["not"] if "not" in node else node.get("child")
         if child is None:
