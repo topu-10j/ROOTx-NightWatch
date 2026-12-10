@@ -8,10 +8,8 @@ from .aggregations import (
     MISSING, aggregate_events, dotted_get, parse_timestamp,
     strict_json_equal, within_inclusive_window,
 )
-from .contracts import Event, HistoryReader
+from .contracts import Event, FactValue, HistoryReader
 from .feature_registry import FEATURES, FeatureSpec
-
-FactValue = Any
 
 
 def _query_history(spec: FeatureSpec, event: Event, history: HistoryReader, group_value: Any) -> list[Event]:
