@@ -118,3 +118,60 @@ def test_validate_ruleset_checks_all_rules() -> None:
         ],
     )
     assert validate_ruleset(rs).version == "1.0"
+
+
+from app.operators import eval_ast
+from app.rule_engine import evaluate, referenced_facts
+
+
+def test_strict_equality_numeric_and_nfc_contains_any() -> None:
+    assert eval_ast({"op": "eq", "left": {"fact": "flag"}, "right": True}, {"flag": 1}) is False
+    assert eval_ast({"op": "eq", "left": {"fact": "amt"}, "right": 100}, {"amt": "100"}) is False
+    assert eval_ast({"op": "gt", "left": {"fact": "amt"}, "right": 50}, {"amt": True}) is False
+    assert eval_ast({"op": "is_missing", "fact": "missing_f"}, {}) is True
+    assert eval_ast({"op": "gte", "left": {"fact": "missing_f"}, "right": 10}, {}) is False
+
+    nfc = "\u0995\u09be"
+    nfd_like = "\u0995\u09be"
+    assert eval_ast(
+        {"op": "contains_any", "fact": "memo", "values": [nfc]},
+        {"memo": f"পেমেন্ট {nfd_like}"},
+    ) is True
+
+
+def test_referenced_facts_includes_after_stop_and_excludes_event_from_result_facts() -> None:
+    r1 = CompiledRule(
+        id="R-1",
+        priority=10,
+        enabled=True,
+        when={"op": "gt", "left": {"fact": "event.amount"}, "right": 100},
+        then={"decision": "HOLD", "reason": "HIGH_AMT", "freeze": False},
+        stop=True,
+    )
+    r2 = CompiledRule(
+        id="R-2",
+        priority=20,
+        enabled=True,
+        when={"op": "gte", "left": {"fact": "f.out_sum_30m"}, "right": 500},
+        then={"decision": "DECLINE", "reason": "BURST", "freeze": True},
+        stop=False,
+    )
+    r_disabled = CompiledRule(
+        id="R-OFF",
+        priority=5,
+        enabled=False,
+        when={"op": "is_missing", "fact": "f.disabled_only"},
+        then={"decision": "DECLINE", "reason": "OFF", "freeze": True},
+        stop=False,
+    )
+    rs = CompiledRuleset(version="1.0", default={"decision": "APPROVE", "reason": "OK"}, rules=[r1, r2, r_disabled])
+
+    refs = referenced_facts(rs)
+    assert refs == {"event.amount", "f.out_sum_30m"}
+
+    res = evaluate(rs, {"event.amount": 200, "f.out_sum_30m": 600, "extra": 999})
+    assert res.matched_rules == ["R-1"]
+    assert res.decision == "HOLD"
+    assert res.freeze is False
+    assert "event.amount" not in res.facts
+    assert res.facts == {"f.out_sum_30m": 600}
