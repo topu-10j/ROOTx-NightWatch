@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from math import floor
 from typing import Any, Iterable, Sequence
 
 MISSING = object()
@@ -34,10 +33,6 @@ def parse_timestamp(value: Any) -> datetime:
     return result
 
 
-def is_json_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
 def strict_json_equal(left: Any, right: Any) -> bool:
     """JSON equality: booleans differ from numbers; integer/float are both numbers."""
     if isinstance(left, bool) or isinstance(right, bool):
@@ -62,6 +57,10 @@ def distinct_values(values: Iterable[Any]) -> list[Any]:
         if not any(strict_json_equal(value, existing) for existing in result):
             result.append(value)
     return result
+
+
+def is_json_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def count_events(events: Sequence[dict[str, Any]]) -> int:
@@ -99,7 +98,12 @@ def minutes_since(events: Sequence[dict[str, Any]], now: datetime) -> int | None
     if not events:
         return None
     latest = parse_timestamp(events[-1].get("ts"))
-    return floor((now - latest).total_seconds() / 60)
+    delta = now - latest
+    total_microseconds = (
+        (delta.days * 86_400 + delta.seconds) * 1_000_000
+        + delta.microseconds
+    )
+    return total_microseconds // 60_000_000
 
 
 def within_inclusive_window(event: dict[str, Any], start: datetime, end: datetime) -> bool:
