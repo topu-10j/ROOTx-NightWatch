@@ -555,3 +555,31 @@ def test_all_accepted_historical_decisions_count_regardless_of_verdict():
     # HistoryReader exposes accepted history, regardless of the earlier decision.
     assert compute_feature("f.out_sum_30m", event("LOGIN"), FakeHistory(rows)) == 60
     assert compute_feature("f.out_count_30m", event("LOGIN"), FakeHistory(rows)) == 3
+
+
+def test_every_bounded_feature_includes_current_timestamp_edge_and_excludes_future_rows():
+    for name, spec in FEATURES.items():
+        if spec.window_minutes is None:
+            continue
+        current = event("SESSION_END", ts=stamp())
+        group_value = dotted_get(current, spec.key)
+        at_right_edge = event(sorted(spec.event_types)[0], seq=1, ts=stamp(),
+                              amount=13, success=False, agent_id="RIGHT",
+                              counterparty={"account_id": "P1", "first_seen": None})
+        after_right_edge = event(sorted(spec.event_types)[0], seq=2, ts=stamp(seconds=1),
+                                 amount=97, success=False, agent_id="FUTURE",
+                                 counterparty={"account_id": "P1", "first_seen": None})
+        if spec.key == "customer.id":
+            at_right_edge["customer"]["id"] = after_right_edge["customer"]["id"] = group_value
+        elif spec.key == "counterparty.account_id":
+            at_right_edge["counterparty"]["account_id"] = group_value
+            after_right_edge["counterparty"]["account_id"] = group_value
+        else:
+            at_right_edge[spec.key] = after_right_edge[spec.key] = group_value
+        if name == "f.dev_big_60m":
+            at_right_edge["amount"] = after_right_edge["amount"] = 10000
+        if name == "f.small_card_10m":
+            at_right_edge["amount"] = after_right_edge["amount"] = 100
+        result = compute_feature(name, current, FakeHistory([at_right_edge, after_right_edge]))
+        expected = 13 if spec.aggregate in {"sum", "max"} else 1
+        assert result == expected, f"Right-edge/future filtering mismatch for {name}: {result!r}"
