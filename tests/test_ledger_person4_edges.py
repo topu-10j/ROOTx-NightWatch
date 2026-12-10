@@ -2,26 +2,48 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.ledger import available_balance, init_ledger, is_confirmed_fraud
-from app.pipeline import process_event
+from app.contracts import RuleResult, SessionState
+from app.ledger import LedgerError, available_balance, init_ledger, is_confirmed_fraud
+from app.pipeline import process_event as _process_event
+
+
+class MemoryHistory:
+    def __init__(self):
+        self.events = {}
+
+    def by_seq(self, seq):
+        return self.events.get(seq)
 
 
 def state(balance=1000, capacity=5, accounts=None):
-    state = SimpleNamespace()
     account_list = accounts or [{"account_id": "A1", "customer_id": "C1", "balance": balance}]
-    state.ledger = init_ledger({
+    config = {
         "accounts": account_list,
         "hold_capacity_per_hour": capacity,
-    })
-    return state
+    }
+    return SessionState(
+        session_id="S-test",
+        config=config,
+        next_seq=1,
+        history=MemoryHistory(),
+        rules=None,
+        ledger=init_ledger(config),
+    )
+
+
+def process_event(event, state_obj, decide_rules):
+    response = _process_event(event, state_obj, decide_rules)
+    if isinstance(event.get("seq"), int) and not isinstance(event.get("seq"), bool):
+        state_obj.history.events[event["seq"]] = event
+    return response
 
 
 def approve(_event):
-    return SimpleNamespace(decision="APPROVE", reason_codes=["NONE"], matched_rules=[], freeze=False, facts={})
+    return RuleResult(decision="APPROVE", reason_codes=["NONE"], matched_rules=[], freeze=False, facts={})
 
 
 def hold(_event):
-    return SimpleNamespace(decision="HOLD", reason_codes=["ACCOUNT_TAKEOVER"], matched_rules=["R-HOLD"], freeze=False, facts={"score": 10})
+    return RuleResult(decision="HOLD", reason_codes=["ACCOUNT_TAKEOVER"], matched_rules=["R-HOLD"], freeze=False, facts={"score": 10})
 
 
 def money(seq=1, kind="CARD_TXN", amount=100, ts="2026-12-10T10:00:00+06:00", account="A1", rail=None, payee="X1"):
@@ -132,7 +154,7 @@ def test_converted_hold_does_not_consume_capacity_and_keeps_metadata():
     assert available_balance(state_obj.ledger, "A1") == 900
     assert state_obj.ledger.hold_usage == {}
 
-    state_obj.ledger.hold_capacity_per_hour = 1
+    state_obj.config["hold_capacity_per_hour"] = 1
     next_hold = process_event(money(seq=2, ts="2026-12-10T10:30:00+06:00"), state_obj, hold)
     assert next_hold["decision"] == "HOLD"
 
@@ -153,22 +175,40 @@ def test_capacity_is_not_returned_after_fraud_or_legit_verdict():
 ])
 def test_fraud_marks_transfer_payee_for_stored_decisions(base_decision, rail):
     state_obj = state(500)
+    if base_decision == "ACCOUNT_FROZEN":
+        state_obj.ledger.frozen_accounts.add("A1")
+    elif base_decision == "INSUFFICIENT_FUNDS":
+        state_obj.ledger.balances["A1"] = 50
 
     def result(_event):
-        if base_decision == "APPROVE":
-            return approve(_event)
-        if base_decision == "ACCOUNT_FROZEN":
-            state_obj.ledger.frozen_accounts.add("A1")
-            return SimpleNamespace(decision="DECLINE", reason_codes=["ACCOUNT_FROZEN"], matched_rules=[], freeze=False, facts={})
-        if base_decision == "INSUFFICIENT_FUNDS":
-            state_obj.ledger.balances["A1"] = 50
-            return approve(_event)
-        return SimpleNamespace(decision="DECLINE", reason_codes=["RISK"], matched_rules=["R"], freeze=False, facts={})
+        if base_decision == "DECLINE":
+            return RuleResult(decision="DECLINE", reason_codes=["MULE_ACTIVITY"], matched_rules=["R"], freeze=False, facts={})
+        return approve(_event)
 
-    process_event(money(seq=1, kind="TRANSFER", amount=100, rail=rail, payee="PX"), state_obj, result)
+    response = process_event(money(seq=1, kind="TRANSFER", amount=100, rail=rail, payee="PX"), state_obj, result)
+    expected_decision = {
+        "APPROVE": "APPROVE",
+        "DECLINE": "DECLINE",
+        "ACCOUNT_FROZEN": "DECLINE",
+        "INSUFFICIENT_FUNDS": "DECLINE",
+    }[base_decision]
+    expected_reason = {
+        "APPROVE": ["NONE"],
+        "DECLINE": ["MULE_ACTIVITY"],
+        "ACCOUNT_FROZEN": ["ACCOUNT_FROZEN"],
+        "INSUFFICIENT_FUNDS": ["INSUFFICIENT_FUNDS"],
+    }[base_decision]
+    expected_matches = ["R"] if base_decision == "DECLINE" else []
+    expected_balance = {"APPROVE": 400, "DECLINE": 500, "ACCOUNT_FROZEN": 500, "INSUFFICIENT_FUNDS": 50}[base_decision]
+    assert response["decision"] == expected_decision
+    assert response["reason_codes"] == expected_reason
+    assert response["matched_rules"] == expected_matches
+    assert response["actions"] == []
+    assert response["balance_after"] == expected_balance
+
     process_event(verdict(1, "FRAUD"), state_obj, approve)
     assert is_confirmed_fraud(state_obj.ledger, "PX")
-    assert state_obj.ledger.records[1]["final_decision"] in {"APPROVE", "DECLINE"}
+    assert state_obj.history.by_seq(1)["type"] == "TRANSFER"
 
 
 def test_fraud_does_not_mark_payee_on_non_transfer_never_or_future_seq():
@@ -196,13 +236,13 @@ def test_frozen_account_rules_freeze_and_open_hold_behavior():
     assert available_balance(state_obj.ledger, "A1") == 550
 
     def freezing(_event):
-        return SimpleNamespace(decision="DECLINE", reason_codes=["ATO"], matched_rules=["R"], freeze=True, facts={})
+        return RuleResult(decision="DECLINE", reason_codes=["ACCOUNT_TAKEOVER"], matched_rules=["R"], freeze=True, facts={})
     freeze_result = process_event(money(seq=4, kind="CARD_TXN", amount=10), state_obj, freezing)
     assert freeze_result["decision"] == "DECLINE"
     assert "A1" in state_obj.ledger.frozen_accounts
 
     def hold_freeze(_event):
-        return SimpleNamespace(decision="HOLD", reason_codes=["ATO"], matched_rules=["R"], freeze=True, facts={})
+        return RuleResult(decision="HOLD", reason_codes=["ACCOUNT_TAKEOVER"], matched_rules=["R"], freeze=True, facts={})
     state_obj2 = state(500)
     hold_result = process_event(money(seq=5), state_obj2, hold_freeze)
     assert hold_result["decision"] == "HOLD"
@@ -214,6 +254,13 @@ def test_frozen_account_rules_freeze_and_open_hold_behavior():
     process_event(verdict(6, "FRAUD"), frozen_hold_state, approve)
     assert available_balance(frozen_hold_state.ledger, "A1") == 500
 
+    frozen_capture_state = state(500)
+    process_event(money(seq=7, kind="CARD_TXN", amount=20), frozen_capture_state, hold)
+    frozen_capture_state.ledger.frozen_accounts.add("A1")
+    process_event(verdict(7, "LEGIT"), frozen_capture_state, approve)
+    assert available_balance(frozen_capture_state.ledger, "A1") == 480
+    assert frozen_capture_state.ledger.open_holds == {}
+
 
 def test_money_safety_large_equal_overfunded_and_no_negative_reservations():
     large = 2 ** 32 + 123
@@ -224,14 +271,22 @@ def test_money_safety_large_equal_overfunded_and_no_negative_reservations():
 
     over = process_event(money(seq=2, amount=1), state_obj, approve)
     assert over["decision"] == "DECLINE"
+    assert over["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+    assert over["matched_rules"] == []
+    assert over["actions"] == []
+    assert over["balance_after"] == 0
     assert available_balance(state_obj.ledger, "A1") == 0
 
     state_obj2 = state(500)
     held = process_event(money(seq=1, amount=300), state_obj2, hold)
     assert held["decision"] == "HOLD"
     blocked = process_event(money(seq=2, amount=201), state_obj2, approve)
+    assert blocked["decision"] == "DECLINE"
     assert blocked["reason_codes"] == ["INSUFFICIENT_FUNDS"]
-    assert available_balance(state_obj2.ledger, "A1") >= 0
+    assert blocked["matched_rules"] == []
+    assert blocked["actions"] == []
+    assert blocked["balance_after"] == 200
+    assert available_balance(state_obj2.ledger, "A1") == 200  # 500 - 300 reserved = 200
 
 
 def test_total_money_conserved_across_credit_approve_hold_capture_and_release():
@@ -249,7 +304,7 @@ def test_total_money_conserved_across_credit_approve_hold_capture_and_release():
 
     process_event(money(seq=3, kind="TRANSFER", amount=300, rail="INTERNAL", payee="X1"), state_obj, hold)
     total_with_hold = sum(state_obj.ledger.balances.values()) + sum(
-        hold["amount"] for hold in state_obj.ledger.reservations.values() if hold["open"]
+        hold.amount for hold in state_obj.ledger.open_holds.values()
     )
     assert total_with_hold == opening + 123
 
@@ -259,3 +314,69 @@ def test_total_money_conserved_across_credit_approve_hold_capture_and_release():
     process_event(money(seq=4, kind="TRANSFER", amount=100, rail="INTERNAL", payee="X1"), state_obj, hold)
     process_event(verdict(4, "FRAUD"), state_obj, approve)
     assert sum(state_obj.ledger.balances.values()) == opening + 123
+
+
+def test_unknown_type_with_amount_is_ack_and_missing_money_amount_is_error():
+    state_obj = state(500)
+    before = dict(state_obj.ledger.balances)
+
+    response = process_event(
+        {"seq": 1, "type": "UNRECOGNIZED_EVENT", "account_id": "A1", "amount": 100},
+        state_obj,
+        approve,
+    )
+    assert response == {
+        "decision": "ACK",
+        "reason_codes": ["NONE"],
+        "matched_rules": [],
+        "actions": [],
+    }
+    assert dict(state_obj.ledger.balances) == before
+
+    with pytest.raises(LedgerError):
+        process_event({"seq": 2, "type": "CARD_TXN", "account_id": "A1"}, state_obj, approve)
+    assert dict(state_obj.ledger.balances) == before
+
+
+def _rule_result_missing_facts():
+    result = RuleResult(decision="APPROVE", reason_codes=["NONE"], matched_rules=[], freeze=False, facts={})
+    del result.facts
+    return result
+
+
+@pytest.mark.parametrize("bad_result", [
+    RuleResult(decision="ACK", reason_codes=["NONE"], matched_rules=[], freeze=False, facts={}),
+    RuleResult(decision="BLOCK", reason_codes=["NONE"], matched_rules=[], freeze=False, facts={}),
+    _rule_result_missing_facts(),
+    SimpleNamespace(decision="APPROVE", reason_codes=["NONE"], matched_rules=[], freeze=False),
+    RuleResult(decision="APPROVE", reason_codes="NONE", matched_rules=[], freeze=False, facts={}),
+])
+def test_invalid_rule_result_raises_without_any_state_change(bad_result):
+    state_obj = state(500)
+    before_balances = dict(state_obj.ledger.balances)
+    before_frozen = set(state_obj.ledger.frozen_accounts)
+    before_holds = dict(state_obj.ledger.open_holds)
+    before_capacity = dict(state_obj.ledger.hold_usage)
+
+    with pytest.raises(LedgerError):
+        process_event(money(seq=1), state_obj, lambda _event: bad_result)
+
+    assert state_obj.ledger.balances == before_balances
+    assert state_obj.ledger.frozen_accounts == before_frozen
+    assert state_obj.ledger.open_holds == before_holds
+    assert state_obj.ledger.hold_usage == before_capacity
+    assert state_obj.history.by_seq(1) is None
+
+
+def test_invalid_hold_timestamp_raises_before_state_change():
+    state_obj = state(500, capacity=1)
+    event = money(seq=1, ts="not-an-iso-timestamp")
+    before = dict(state_obj.ledger.balances)
+
+    with pytest.raises(LedgerError):
+        process_event(event, state_obj, hold)
+
+    assert state_obj.ledger.balances == before
+    assert state_obj.ledger.open_holds == {}
+    assert state_obj.ledger.hold_usage == {}
+    assert state_obj.history.by_seq(1) is None

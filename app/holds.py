@@ -1,46 +1,44 @@
-"""Reservation helpers for banking holds and analyst verdicts."""
+"""Reservation and resolution boundary owned by Yasin."""
 
-from app.ledger import LedgerState, debit, credit
-
-
-def reserve(ledger: LedgerState, seq: int, event: dict) -> bool:
-    """Reserve exact funds and store the open reservation by sequence."""
-    account_id = event.get("account_id")
-    amount = event.get("amount")
-    if not isinstance(amount, int) or isinstance(amount, bool):
-        return False
-    if not debit(ledger, account_id, amount):
-        return False
-    counterparty = event.get("counterparty") or {}
-    ledger.reservations[seq] = {
-        "account_id": account_id,
-        "amount": amount,
-        "rail": event.get("rail"),
-        "counterparty_account_id": (
-            counterparty.get("account_id") if event.get("type") == "TRANSFER" else None
-        ),
-        "open": True,
-    }
-    return True
+from .contracts import Hold, LedgerState, Verdict
+from .ledger import LedgerError, credit, debit
 
 
-def release(ledger: LedgerState, seq: int) -> bool:
-    """Release an open reservation and return funds to the sender."""
-    hold = ledger.reservations.get(seq)
-    if hold is None or not hold.get("open"):
-        return False
-    hold["open"] = False
-    credit(ledger, hold["account_id"], hold["amount"])
-    return True
+def reserve_hold(ledger: LedgerState, seq: int, hold: Hold) -> None:
+    """Reserve the sender's funds for a qualifying final HOLD."""
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        raise LedgerError("hold sequence must be a positive integer")
+    if seq in ledger.open_holds or seq in ledger.verdicts:
+        raise LedgerError("sequence already has a hold or verdict")
+    if not isinstance(hold.account_id, str):
+        raise LedgerError("hold account_id must be a string")
+    if not isinstance(hold.amount, int) or isinstance(hold.amount, bool) or hold.amount < 1:
+        raise LedgerError("hold amount must be a positive integer")
+    if hold.internal_target is not None and not isinstance(hold.internal_target, str):
+        raise LedgerError("hold internal_target must be a string or None")
+    if not debit(ledger, hold.account_id, hold.amount):
+        raise LedgerError("hold cannot reserve unavailable funds")
+    ledger.open_holds[seq] = hold
 
 
-def capture(ledger: LedgerState, seq: int) -> bool:
-    """Capture an open reservation as a final debit."""
-    hold = ledger.reservations.get(seq)
-    if hold is None or not hold.get("open"):
-        return False
-    hold["open"] = False
-    if hold["rail"] == "INTERNAL":
-        receiver = hold["counterparty_account_id"]
-        credit(ledger, receiver, hold["amount"])
-    return True
+def resolve_hold(ledger: LedgerState, ref_seq: int, verdict: Verdict) -> None:
+    """Apply the money effect of a verdict to an open reservation."""
+    if not isinstance(ref_seq, int) or isinstance(ref_seq, bool) or ref_seq < 1:
+        raise LedgerError("verdict ref_seq must be a positive integer")
+    if not isinstance(verdict, str) or verdict not in {"FRAUD", "LEGIT"}:
+        raise LedgerError("verdict must be FRAUD or LEGIT")
+    if ref_seq in ledger.verdicts:
+        return
+    hold = ledger.open_holds.get(ref_seq)
+    if hold is None:
+        return
+    if hold.account_id not in ledger.balances:
+        raise LedgerError("held account is missing from ledger")
+
+    if verdict == "FRAUD":
+        credit(ledger, hold.account_id, hold.amount)
+    elif hold.internal_target is not None:
+        credit(ledger, hold.internal_target, hold.amount)
+
+    del ledger.open_holds[ref_seq]
+    ledger.verdicts[ref_seq] = verdict

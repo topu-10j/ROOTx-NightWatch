@@ -1,29 +1,46 @@
 import json
 import random
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from app.ledger import (
-    available_balance,
-    init_ledger,
-    is_confirmed_fraud,
-)
-from app.pipeline import process_event
+from app.contracts import RuleResult, SessionState
+from app.ledger import available_balance, init_ledger, is_confirmed_fraud
+from app.pipeline import process_event as _process_event
+
+
+class MemoryHistory:
+    def __init__(self):
+        self.events = {}
+
+    def by_seq(self, seq):
+        return self.events.get(seq)
 
 
 def state_with(balance=1000, capacity=5, account_id="A1"):
-    state = SimpleNamespace()
-    state.ledger = init_ledger({
+    config = {
         "accounts": [{"account_id": account_id, "customer_id": "C1", "balance": balance}],
         "hold_capacity_per_hour": capacity,
-    })
-    return state
+    }
+    return SessionState(
+        session_id="S-test",
+        config=config,
+        next_seq=1,
+        history=MemoryHistory(),
+        rules=None,
+        ledger=init_ledger(config),
+    )
+
+
+def process_event(event, state, decide_rules):
+    response = _process_event(event, state, decide_rules)
+    if isinstance(event.get("seq"), int) and not isinstance(event.get("seq"), bool):
+        state.history.events[event["seq"]] = event
+    return response
 
 
 def approve(_event):
-    return SimpleNamespace(
+    return RuleResult(
         decision="APPROVE",
         reason_codes=["NONE"],
         matched_rules=[],
@@ -33,7 +50,7 @@ def approve(_event):
 
 
 def hold(_event):
-    return SimpleNamespace(
+    return RuleResult(
         decision="HOLD",
         reason_codes=["ACCOUNT_TAKEOVER"],
         matched_rules=["R-HOLD"],
@@ -123,12 +140,12 @@ def test_decline_changes_no_balance_or_reservations():
     state = state_with(500)
 
     def decline(_event):
-        return SimpleNamespace(decision="DECLINE", reason_codes=["CARD_TESTING"], matched_rules=["R-D"], freeze=False, facts={"x": 1})
+        return RuleResult(decision="DECLINE", reason_codes=["CARD_TESTING"], matched_rules=["R-D"], freeze=False, facts={"x": 1})
 
     response = process_event(money_event(amount=100), state, decline)
     assert response["decision"] == "DECLINE"
     assert available_balance(state.ledger, "A1") == 500
-    assert state.ledger.reservations == {}
+    assert state.ledger.open_holds == {}
 
 
 def test_hold_reserves_and_reservation_blocks_later_debit():
@@ -203,7 +220,7 @@ def test_freeze_only_on_final_decline_freeze_and_later_money_out_is_frozen():
     state = state_with(500)
 
     def freezing(_event):
-        return SimpleNamespace(decision="DECLINE", reason_codes=["ACCOUNT_TAKEOVER"], matched_rules=["R-FREEZE"], freeze=True, facts={})
+        return RuleResult(decision="DECLINE", reason_codes=["ACCOUNT_TAKEOVER"], matched_rules=["R-FREEZE"], freeze=True, facts={})
 
     response = process_event(money_event(seq=1, amount=100), state, freezing)
     assert response["actions"] == [{"type": "FREEZE", "account_id": "A1"}]
@@ -216,7 +233,7 @@ def test_freeze_only_on_final_decline_freeze_and_later_money_out_is_frozen():
 
 def test_freeze_flag_with_hold_does_not_freeze():
     state = state_with(500)
-    result = SimpleNamespace(decision="HOLD", reason_codes=["ACCOUNT_TAKEOVER"], matched_rules=["R"], freeze=True, facts={})
+    result = RuleResult(decision="HOLD", reason_codes=["ACCOUNT_TAKEOVER"], matched_rules=["R"], freeze=True, facts={})
     response = process_event(money_event(), state, lambda _event: result)
     assert response["decision"] == "HOLD"
     assert response["actions"] == []
@@ -276,13 +293,18 @@ def test_repeated_verdicts_have_no_extra_money_effect(verdict):
 def test_verdict_on_non_hold_or_non_money_or_unknown_has_no_money_effect(kind, rail, decision):
     state = state_with(500)
     event = money_event(seq=1, kind=kind, rail=rail, amount=100)
-    response = process_event(event, state, approve if decision == "APPROVE" else lambda _e: SimpleNamespace(
+    response = process_event(event, state, approve if decision == "APPROVE" else lambda _e: RuleResult(
         decision="DECLINE", reason_codes=["CARD_TESTING"], matched_rules=[], freeze=False, facts={}
     ))
     before = dict(state.ledger.balances)
     process_event({"seq": 2, "ts": "2026-12-10T10:01:00+06:00", "type": "ANALYST_VERDICT", "ref_seq": 1, "verdict": "FRAUD"}, state, approve)
     assert dict(state.ledger.balances) == before or kind == "TRANSFER" and rail == "INTERNAL"
-    assert state.ledger.records[1]["final_decision"] == response["decision"]
+    assert response["decision"] == decision
+    expected_balance = 400 if decision == "APPROVE" else 500
+    assert response["reason_codes"] == (["NONE"] if decision == "APPROVE" else ["CARD_TESTING"])
+    assert response["matched_rules"] == []
+    assert response["actions"] == []
+    assert response["balance_after"] == expected_balance
 
 
 @pytest.mark.parametrize("kind", ["TRANSFER", "NPSB"])
@@ -293,7 +315,7 @@ def test_fraud_verdict_marks_transfer_payee_even_if_declined_or_approved(kind):
         process_event(event, state, approve)
     else:
         event = money_event(seq=1, kind="TRANSFER", rail="NPSB", payee="X9", amount=100)
-        process_event(event, state, lambda _e: SimpleNamespace(decision="DECLINE", reason_codes=["MULE_ACTIVITY"], matched_rules=["R"], freeze=False, facts={}))
+        process_event(event, state, lambda _e: RuleResult(decision="DECLINE", reason_codes=["MULE_ACTIVITY"], matched_rules=["R"], freeze=False, facts={}))
     process_event({"seq": 2, "type": "ANALYST_VERDICT", "ref_seq": 1, "verdict": "FRAUD"}, state, approve)
     assert is_confirmed_fraud(state.ledger, "X9")
 
@@ -339,9 +361,21 @@ def test_thirty_debit_burst_never_overdraws():
     debits = 0
     for seq in range(1, 31):
         response = process_event(money_event(seq=seq, kind="CARD_TXN", amount=10), state, approve)
-        if response["decision"] == "APPROVE":
+        if seq <= 10:
+            assert response["decision"] == "APPROVE"
+            assert response["reason_codes"] == ["NONE"]
+            assert response["matched_rules"] == []
+            assert response["actions"] == []
+            assert response["balance_after"] == 100 - seq * 10
             debits += 10
-        assert available_balance(state.ledger, "A1") >= 0
+        else:
+            assert response["decision"] == "DECLINE"
+            assert response["reason_codes"] == ["INSUFFICIENT_FUNDS"]
+            assert response["matched_rules"] == []
+            assert response["actions"] == []
+            assert response["balance_after"] == 0
+        expected_balance = max(100 - min(seq, 10) * 10, 0)
+        assert available_balance(state.ledger, "A1") == expected_balance  # 100 - each approved 10-taka debit
     assert debits <= 100
 
 
@@ -353,6 +387,9 @@ def test_seeded_random_conservation_against_independent_oracle():
     opening_total = 15000
     money_in = 0
     final_external_debits = 0
+    expected_a1 = 10000
+    expected_x1 = 5000
+    expected_hold_usage = 0
 
     for seq in range(1, 101):
         kind = rng.choice(["CARD_TXN", "BILL_PAY", "TRANSFER", "SALARY_CREDIT"])
@@ -365,35 +402,67 @@ def test_seeded_random_conservation_against_independent_oracle():
         decision = rng.choice(["APPROVE", "HOLD", "DECLINE"])
 
         def fake(_event, chosen=decision):
-            return SimpleNamespace(decision=chosen, reason_codes=["NONE"], matched_rules=[], freeze=False, facts={})
+            return RuleResult(decision=chosen, reason_codes=["NONE"], matched_rules=[], freeze=False, facts={})
 
-        response = process_event(event, state, fake)
-
-        if kind in ("SALARY_CREDIT", "REMITTANCE_IN"):
+        expected_decision = decision
+        expected_reason_codes = ["NONE"]
+        if kind == "SALARY_CREDIT":
+            expected_a1 += amount
             money_in += amount
-        elif response["decision"] == "APPROVE":
-            if kind != "TRANSFER" or event["rail"] != "INTERNAL":
+            expected_decision = "APPROVE"
+        elif amount > expected_a1:
+            expected_decision = "DECLINE"
+            expected_reason_codes = ["INSUFFICIENT_FUNDS"]
+        elif decision == "APPROVE":
+            expected_a1 -= amount
+        elif decision == "HOLD":
+            if expected_hold_usage >= 5:
+                expected_decision = "APPROVE"
+                expected_reason_codes = ["HOLD_CAPACITY_EXCEEDED"]
+                expected_a1 -= amount
+            else:
+                expected_hold_usage += 1
+                expected_a1 -= amount
+
+        if kind != "SALARY_CREDIT" and expected_decision == "APPROVE":
+            if kind == "TRANSFER" and event["rail"] == "INTERNAL":
+                expected_x1 += amount
+            else:
                 final_external_debits += amount
 
+        response = process_event(event, state, fake)
+        assert response["decision"] == expected_decision
+        assert response["reason_codes"] == expected_reason_codes
+        assert response["matched_rules"] == []
+        assert response["actions"] == []
+        assert response["balance_after"] == expected_a1
+
         ledger_total = sum(state.ledger.balances.values()) + sum(
-            hold["amount"] for hold in state.ledger.reservations.values() if hold["open"]
+            hold.amount for hold in state.ledger.open_holds.values()
         )
         assert ledger_total == opening_total + money_in - final_external_debits
-        assert available_balance(state.ledger, "A1") >= 0
+        assert available_balance(state.ledger, "A1") == expected_a1
+        assert available_balance(state.ledger, "X1") == expected_x1
 
 
 def test_night_zero_replay():
     fixture = Path(__file__).with_name("fixtures") / "night_0.json"
     night = json.loads(fixture.read_text(encoding="utf-8"))
     start = next(delivery["event"] for delivery in night["deliveries"] if delivery["event"]["type"] == "SESSION_START")
-    state = SimpleNamespace()
-    state.ledger = init_ledger(start["config"])
+    config = start["config"]
+    state = SessionState(
+        session_id=start["session_id"],
+        config=config,
+        next_seq=1,
+        history=MemoryHistory(),
+        rules=None,
+        ledger=init_ledger(config),
+    )
     expected_by_seq = {delivery["event"]["seq"]: delivery["body"] for delivery in night["deliveries"]}
-    expected_events = {delivery["event"]["seq"]: delivery["event"] for delivery in night["deliveries"]}
 
     def replay_rules(event):
         body = expected_by_seq[event["seq"]]
-        return SimpleNamespace(
+        return RuleResult(
             decision=body["decision"],
             reason_codes=body["reason_codes"],
             matched_rules=body["matched_rules"],
