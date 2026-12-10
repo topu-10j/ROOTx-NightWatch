@@ -19,15 +19,22 @@ def _collect_node_facts(node: Any, out: set[str]) -> None:
         return
     op = node.get("op")
     if op in ("all", "any"):
-        for child in node.get("clauses", []):
+        clauses = node.get("clauses")
+        if not isinstance(clauses, list):
+            clauses = node.get(op, [])
+        for child in clauses:
             _collect_node_facts(child, out)
     elif op == "not":
-        _collect_node_facts(node.get("child"), out)
-    elif op == "is_missing" or op in ("in", "contains_any"):
+        child = node.get("child") if "child" in node else node.get("not")
+        _collect_node_facts(child, out)
+    elif op in ("is_missing", "in", "not_in", "contains_any"):
         fact = node.get("fact")
         if isinstance(fact, str) and fact:
             out.add(fact)
     elif op in ("eq", "neq", "gt", "gte", "lt", "lte"):
+        fact = node.get("fact")
+        if isinstance(fact, str) and fact:
+            out.add(fact)
         left = node.get("left")
         if isinstance(left, dict) and isinstance(left.get("fact"), str) and left["fact"]:
             out.add(left["fact"])

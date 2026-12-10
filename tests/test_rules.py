@@ -1,216 +1,233 @@
-from app.contracts import CompiledRule, CompiledRuleset, CompilationError, RuleResult
-
-
-def test_contracts_dataclasses_and_error() -> None:
-    rule = CompiledRule(
-        id="R-1",
-        priority=10,
-        enabled=True,
-        when={"op": "gte", "left": {"fact": "account.balance"}, "right": 1000},
-        then={"decision": "HOLD", "reason": "HIGH_BALANCE", "freeze": False},
-        stop=False,
-    )
-    ruleset = CompiledRuleset(
-        version="1.0",
-        default={"decision": "APPROVE", "reason": "DEFAULT_ALLOW"},
-        rules=[rule],
-    )
-    result = RuleResult(
-        decision="APPROVE",
-        reason_codes=["DEFAULT_ALLOW"],
-        matched_rules=[],
-        freeze=False,
-        facts={},
-    )
-    err = CompilationError("invalid rule")
-
-    assert ruleset.version == "1.0"
-    assert ruleset.rules[0].id == "R-1"
-    assert result.decision == "APPROVE"
-    assert err.code == "COMPILATION_FAILED"
-
+from __future__ import annotations
 
 import asyncio
+
+from app.ast_validator import validate_ast_node, validate_ruleset
 from app.compiler import compile_ruleset
+from app.contracts import CompilationError, CompiledRule, CompiledRuleset
+from app.operators import eval_ast
+from app.rule_engine import evaluate, referenced_facts
 
 
-def test_compile_outcome_first_and_last_with_quoted_literals() -> None:
-    raw = {
-        "version": "2026.1",
-        "default": {"decision": "APPROVE", "reason": "DEFAULT_OK"},
+def test_baseline_contracts_and_dataclasses() -> None:
+    rule = CompiledRule(
+        id="R-BASE",
+        priority=1,
+        enabled=True,
+        when={"fact": "event.amount", "op": "gt", "value": 100},
+        then={"decision": "HOLD", "reason": "NONE", "freeze": False},
+        stop=False,
+    )
+    rs = CompiledRuleset(version="v1", default={"decision": "APPROVE", "reason": "NONE"}, rules=[rule])
+    assert rs.rules[0].id == "R-BASE"
+
+
+def test_compile_night_0_r1_and_r2_paraphrases() -> None:
+    r1_raw = {
+        "version": "R-1",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
         "rules": [
             {
-                "id": "R-OUT-FIRST",
-                "priority": 1,
+                "id": "R-ATO-02",
+                "priority": 10,
                 "enabled": True,
-                "text": 'DECLINE if txn.memo contains_any ["টেস্ট বাংলা", "Suspicious Word"]',
-                "stop": False,
+                "text": (
+                    "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee "
+                    "they have never paid before, and on top of both of those either the amount is 50000 Taka or "
+                    "more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, "
+                    "card payments or bill payments) in the 10 minutes before this one, then decline it as an "
+                    "account takeover, freeze the account, and don't check any further rules."
+                ),
+            }
+        ],
+    }
+    compiled_r1 = asyncio.run(compile_ruleset(r1_raw))
+    rule_r1 = compiled_r1.rules[0]
+    assert rule_r1.then == {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": True}
+    assert rule_r1.stop is True
+
+    matched_facts = {
+        "f.mins_since_sim_swap": 60,
+        "counterparty.is_new": True,
+        "event.amount": 1000,
+        "f.out_count_10m": 1,
+    }
+    assert eval_ast(rule_r1.when, matched_facts) is True
+
+    r2_raw = {
+        "version": "R-2",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-ATO-02",
+                "priority": 10,
+                "enabled": True,
+                "text": (
+                    "Decline it as an account takeover and freeze the account when three things come together: "
+                    "the customer's latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this "
+                    "customer has never paid before, and either the amount is at least 50000 Taka or this "
+                    "account already made at least 1 outgoing payment (a transfer, MFS cash-out, card payment or "
+                    "bill payment) in the 10 minutes before this one. Once that matches, don't check any further rules."
+                ),
             },
             {
-                "id": "R-OUT-LAST",
+                "id": "R-ATO-03",
+                "priority": 20,
+                "enabled": True,
+                "text": (
+                    "If the customer has failed to log in 2 or more times in the 45 minutes before this event, "
+                    "and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account "
+                    "takeover, and keep checking the rest."
+                ),
+            },
+        ],
+    }
+    compiled_r2 = asyncio.run(compile_ruleset(r2_raw))
+    assert len(compiled_r2.rules) == 2
+    assert compiled_r2.rules[1].then == {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": False}
+    assert compiled_r2.rules[1].stop is False
+    assert "f.failed_logins_45m" in referenced_facts(compiled_r2)
+
+
+def test_not_vs_neq_not_in_quoted_list_and_empty_string_contains_any() -> None:
+    raw = {
+        "version": "2026.3",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-LIST",
+                "priority": 1,
+                "enabled": True,
+                "text": 'DECLINE if event.memo contains any of these, ignoring case: ["টেস্ট বাংলা", ""] and event.rail is none of these: ["RTGS"]',
+            },
+            {
+                "id": "R-NOT-VS-NEQ",
                 "priority": 2,
                 "enabled": True,
-                "text": "if account.balance >= 50000 then HOLD freeze reason HIGH_VALUE",
-                "stop": True,
+                "text": "HOLD if it is not the case that event.amount is 500",
             },
         ],
     }
     compiled = asyncio.run(compile_ruleset(raw))
-    assert len(compiled.rules) == 2
-    assert compiled.rules[0].then["decision"] == "DECLINE"
-    assert compiled.rules[0].when["values"] == ["টেস্ট বাংলা", "Suspicious Word"]
-    assert compiled.rules[1].then["decision"] == "HOLD"
-    assert compiled.rules[1].then["freeze"] is True
-    assert compiled.rules[1].stop is True
+
+    # Empty string literal "" in contains_any matches any present string, while missing memo returns False
+    assert eval_ast(compiled.rules[0].when, {"event.memo": "যেকোনো টেক্সট", "event.rail": "NPSB"}) is True
+    assert eval_ast(compiled.rules[0].when, {"event.rail": "NPSB"}) is False
+    assert eval_ast(compiled.rules[0].when, {"event.memo": "x", "event.rail": "RTGS"}) is False
+
+    # Missing fact with `not` around leaf becomes True because leaf evaluates to False
+    assert eval_ast(compiled.rules[1].when, {}) is True
+    # Strict neq on missing fact is False
+    assert eval_ast({"fact": "event.amount", "op": "neq", "value": 500}, {}) is False
 
 
-def test_compile_failure_raises_compilation_error() -> None:
-    raw = {
-        "version": "2026.1",
-        "default": {"decision": "APPROVE", "reason": "DEFAULT_OK"},
-        "rules": [
-            {"id": "R-BAD", "priority": 1, "enabled": True, "text": "completely invalid syntax $$$"}
-        ],
-    }
+def test_ast_validator_unknown_fact_type_mismatch_and_depth() -> None:
+    mismatch_node = {"fact": "counterparty.is_new", "op": "eq", "value": 1}
+    validate_ast_node(mismatch_node)
+    assert eval_ast(mismatch_node, {"counterparty.is_new": True}) is False
+
+    unknown_fact_node = {"fact": "unknown.custom_metric", "op": "gte", "value": 10}
+    validate_ast_node(unknown_fact_node)
+    assert eval_ast(unknown_fact_node, {}) is False
+
+    deep: dict = {"fact": "event.amount", "op": "gt", "value": 0}
+    for _ in range(10):
+        deep = {"op": "not", "child": deep}
     try:
-        asyncio.run(compile_ruleset(raw))
+        validate_ast_node(deep, max_depth=4)
         assert False, "Expected CompilationError"
     except CompilationError as exc:
         assert exc.code == "COMPILATION_FAILED"
 
 
-from app.ast_validator import validate_ast_node, validate_ruleset
-
-
-def test_ast_validator_allows_unknown_fact_and_intentional_type_mismatch() -> None:
-    node = {
-        "op": "gt",
-        "left": {"fact": "unknown.custom_feature_99m"},
-        "right": "not-a-number",
-    }
-    validate_ast_node(node)
-
-
-def test_ast_validator_rejects_excessive_depth() -> None:
-    deep: dict = {"op": "is_missing", "fact": "x"}
-    for _ in range(20):
-        deep = {"op": "not", "child": deep}
-
-    try:
-        validate_ast_node(deep, max_depth=5)
-        assert False, "Expected CompilationError for max_depth"
-    except CompilationError as exc:
-        assert exc.code == "COMPILATION_FAILED"
-
-
-def test_validate_ruleset_checks_all_rules() -> None:
-    rs = CompiledRuleset(
-        version="1.0",
-        default={"decision": "APPROVE"},
-        rules=[
-            CompiledRule(
-                id="R-1",
-                priority=1,
-                enabled=False,
-                when={"op": "gte", "left": {"fact": "account.balance"}, "right": 100},
-                then={"decision": "HOLD", "freeze": False},
-            )
-        ],
-    )
-    assert validate_ruleset(rs).version == "1.0"
-
-
-from app.operators import eval_ast
-from app.rule_engine import evaluate, referenced_facts
-
-
-def test_strict_equality_numeric_and_nfc_contains_any() -> None:
-    assert eval_ast({"op": "eq", "left": {"fact": "flag"}, "right": True}, {"flag": 1}) is False
-    assert eval_ast({"op": "eq", "left": {"fact": "amt"}, "right": 100}, {"amt": "100"}) is False
-    assert eval_ast({"op": "gt", "left": {"fact": "amt"}, "right": 50}, {"amt": True}) is False
-    assert eval_ast({"op": "is_missing", "fact": "missing_f"}, {}) is True
-    assert eval_ast({"op": "gte", "left": {"fact": "missing_f"}, "right": 10}, {}) is False
-
-    nfc = "\u0995\u09be"
-    nfd_like = "\u0995\u09be"
-    assert eval_ast(
-        {"op": "contains_any", "fact": "memo", "values": [nfc]},
-        {"memo": f"পেমেন্ট {nfd_like}"},
-    ) is True
-
-
-def test_referenced_facts_includes_after_stop_and_excludes_event_from_result_facts() -> None:
-    r1 = CompiledRule(
-        id="R-1",
-        priority=10,
-        enabled=True,
-        when={"op": "gt", "left": {"fact": "event.amount"}, "right": 100},
-        then={"decision": "HOLD", "reason": "HIGH_AMT", "freeze": False},
-        stop=True,
-    )
-    r2 = CompiledRule(
-        id="R-2",
-        priority=20,
-        enabled=True,
-        when={"op": "gte", "left": {"fact": "f.out_sum_30m"}, "right": 500},
-        then={"decision": "DECLINE", "reason": "BURST", "freeze": True},
-        stop=False,
-    )
-    r_disabled = CompiledRule(
-        id="R-OFF",
-        priority=5,
-        enabled=False,
-        when={"op": "is_missing", "fact": "f.disabled_only"},
-        then={"decision": "DECLINE", "reason": "OFF", "freeze": True},
-        stop=False,
-    )
-    rs = CompiledRuleset(version="1.0", default={"decision": "APPROVE", "reason": "OK"}, rules=[r1, r2, r_disabled])
-
-    refs = referenced_facts(rs)
-    assert refs == {"event.amount", "f.out_sum_30m"}
-
-    res = evaluate(rs, {"event.amount": 200, "f.out_sum_30m": 600, "extra": 999})
-    assert res.matched_rules == ["R-1"]
-    assert res.decision == "HOLD"
-    assert res.freeze is False
-    assert "event.amount" not in res.facts
-    assert res.facts == {"f.out_sum_30m": 600}
-
-
-def test_nested_groups_empty_groups_and_priority_tie_order() -> None:
-    raw = {
-        "version": "2026.2",
-        "default": {"decision": "APPROVE", "reason": "DEFAULT_OK"},
+def test_empty_groups_priority_ties_stop_disabled_and_cache_invalidation() -> None:
+    raw_v1 = {
+        "version": "1.0",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
         "rules": [
             {
-                "id": "R-TIE-B",
+                "id": "R-TIE-Z",
                 "priority": 10,
                 "enabled": True,
-                "text": "HOLD if (f.out_sum_30m > 100 and not txn.geo_is_home) or f.failed_logins_30m >= 3",
+                "text": "If empty all, then hold it as mule activity, and keep checking the rest.",
             },
             {
                 "id": "R-TIE-A",
                 "priority": 10,
                 "enabled": True,
-                "text": "DECLINE freeze reason FRAUD_RING if empty all",
+                "text": "If empty any, then decline it as card testing, freeze the account, and don't check any further rules.",
             },
             {
-                "id": "R-EMPTY-ANY",
+                "id": "R-AFTER-STOP",
                 "priority": 20,
                 "enabled": True,
-                "text": "HOLD if empty any",
+                "text": "If f.out_sum_30m more than 100, then decline it as social engineering scam, and don't check any further rules.",
+            },
+            {
+                "id": "R-DISABLED",
+                "priority": 1,
+                "enabled": False,
+                "text": "If f.disabled_fact is missing or null, then decline it as dormant reactivation, freeze the account, and don't check any further rules.",
             },
         ],
     }
-    compiled = asyncio.run(compile_ruleset(raw))
-    assert eval_ast(compiled.rules[1].when, {}) is True
-    assert eval_ast(compiled.rules[2].when, {}) is False
+    c1 = asyncio.run(compile_ruleset(raw_v1))
+    assert "f.disabled_fact" not in referenced_facts(c1)
+    assert "f.out_sum_30m" in referenced_facts(c1)
 
-    res = evaluate(
-        compiled,
-        {"f.out_sum_30m": 250, "txn.geo_is_home": False, "f.failed_logins_30m": 0},
-    )
-    assert res.matched_rules == ["R-TIE-A", "R-TIE-B"]
-    assert res.decision == "DECLINE"
-    assert res.freeze is True
-    assert res.reason_codes == ["FRAUD_RING", "OUT_SUM_30M"]
+    res1 = evaluate(c1, {"f.out_sum_30m": 500, "ignored_extra": 123})
+    assert res1.matched_rules == ["R-TIE-Z", "R-AFTER-STOP"]
+    assert res1.decision == "DECLINE"
+    assert res1.reason_codes == ["MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM"]
+    assert res1.freeze is False
+    assert res1.facts == {"f.out_sum_30m": 500}
+
+    # Changing rule text must not serve stale cached AST
+    raw_v2 = {
+        "version": "1.0",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {
+                "id": "R-TIE-Z",
+                "priority": 10,
+                "enabled": True,
+                "text": "If empty all, then decline it as mule activity, freeze the account, and don't check any further rules.",
+            }
+        ],
+    }
+    c2 = asyncio.run(compile_ruleset(raw_v2))
+    res2 = evaluate(c2, {})
+    assert res2.decision == "DECLINE"
+    assert res2.freeze is True
+
+
+def test_compilation_error_and_llm_fallback() -> None:
+    bad_raw = {
+        "version": "1.0",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [{"id": "R-ERR", "priority": 1, "enabled": True, "text": "invalid uncompilable rule"}],
+    }
+    try:
+        asyncio.run(compile_ruleset(bad_raw))
+        assert False, "Expected CompilationError"
+    except CompilationError as exc:
+        assert exc.code == "COMPILATION_FAILED"
+
+    async def _fallback(_: dict) -> CompiledRuleset:
+        return CompiledRuleset(
+            version="1.0",
+            default={"decision": "APPROVE", "reason": "NONE"},
+            rules=[
+                CompiledRule(
+                    id="R-ERR",
+                    priority=1,
+                    enabled=True,
+                    when={"fact": "event.amount", "op": "gte", "value": 10},
+                    then={"decision": "HOLD", "reason": "NONE", "freeze": False},
+                    stop=False,
+                )
+            ],
+        )
+
+    compiled_fb = asyncio.run(compile_ruleset(bad_raw, llm_fallback=_fallback))
+    assert compiled_fb.rules[0].id == "R-ERR"

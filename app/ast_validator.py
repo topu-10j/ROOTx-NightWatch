@@ -7,13 +7,35 @@ from app.contracts import CompilationError, CompiledRule, CompiledRuleset
 
 MAX_AST_DEPTH = 16
 COMPARISON_OPS = frozenset({"eq", "neq", "gt", "gte", "lt", "lte"})
-MEMBERSHIP_OPS = frozenset({"in", "contains_any"})
+MEMBERSHIP_OPS = frozenset({"in", "not_in", "contains_any"})
 LOGICAL_GROUP_OPS = frozenset({"all", "any"})
 ALLOWED_DECISIONS = frozenset({"DECLINE", "HOLD", "APPROVE"})
 
 
 def _is_valid_scalar_literal(val: Any) -> bool:
     return val is None or isinstance(val, (bool, int, float, str))
+
+
+def _has_fact(node: dict[str, Any]) -> bool:
+    fact = node.get("fact")
+    if isinstance(fact, str) and fact.strip():
+        return True
+    left = node.get("left")
+    return isinstance(left, dict) and isinstance(left.get("fact"), str) and bool(left["fact"].strip())
+
+
+def _get_values_list(node: dict[str, Any]) -> Any:
+    if "values" in node:
+        return node.get("values")
+    return node.get("value")
+
+
+def _get_comparison_rhs(node: dict[str, Any]) -> tuple[bool, Any]:
+    if "value" in node:
+        return True, node.get("value")
+    if "right" in node:
+        return True, node.get("right")
+    return False, None
 
 
 def validate_ast_node(node: Any, *, depth: int = 0, max_depth: int = MAX_AST_DEPTH) -> None:
@@ -28,7 +50,7 @@ def validate_ast_node(node: Any, *, depth: int = 0, max_depth: int = MAX_AST_DEP
         raise CompilationError("AST node missing valid string 'op'")
 
     if op in LOGICAL_GROUP_OPS:
-        clauses = node.get("clauses")
+        clauses = node.get("clauses") if "clauses" in node else node.get(op)
         if not isinstance(clauses, list):
             raise CompilationError(f"Operator {op!r} requires a 'clauses' list")
         for child in clauses:
@@ -36,33 +58,31 @@ def validate_ast_node(node: Any, *, depth: int = 0, max_depth: int = MAX_AST_DEP
         return
 
     if op == "not":
-        child = node.get("child")
+        child = node.get("child") if "child" in node else node.get("not")
         if child is None:
             raise CompilationError("Operator 'not' requires a 'child' node")
         validate_ast_node(child, depth=depth + 1, max_depth=max_depth)
         return
 
     if op == "is_missing":
-        fact = node.get("fact")
-        if not isinstance(fact, str) or not fact.strip():
+        if not _has_fact(node):
             raise CompilationError("Operator 'is_missing' requires a non-empty 'fact' string")
         return
 
     if op in MEMBERSHIP_OPS:
-        fact = node.get("fact")
-        if not isinstance(fact, str) or not fact.strip():
+        if not _has_fact(node):
             raise CompilationError(f"Operator {op!r} requires a non-empty 'fact' string")
-        values = node.get("values")
+        values = _get_values_list(node)
         if not isinstance(values, list) or not all(_is_valid_scalar_literal(v) for v in values):
-            raise CompilationError(f"Operator {op!r} requires a 'values' list of scalar literals")
+            raise CompilationError(f"Operator {op!r} requires a list of scalar literals")
         return
 
     if op in COMPARISON_OPS:
-        left = node.get("left")
-        if not isinstance(left, dict) or not isinstance(left.get("fact"), str) or not left["fact"].strip():
-            raise CompilationError(f"Operator {op!r} requires 'left': {{'fact': '<name>'}}")
-        if "right" not in node or not _is_valid_scalar_literal(node.get("right")):
-            raise CompilationError(f"Operator {op!r} requires a valid scalar 'right' literal")
+        if not _has_fact(node):
+            raise CompilationError(f"Operator {op!r} requires a non-empty 'fact'")
+        has_rhs, rhs = _get_comparison_rhs(node)
+        if not has_rhs or not _is_valid_scalar_literal(rhs):
+            raise CompilationError(f"Operator {op!r} requires a valid scalar literal")
         return
 
     raise CompilationError(f"Unsupported AST operator: {op!r}")

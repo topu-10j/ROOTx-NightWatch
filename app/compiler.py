@@ -9,8 +9,19 @@ from app.ast_validator import validate_ruleset
 from app.contracts import CompilationError, CompiledRule, CompiledRuleset
 
 
-_QUOTE_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\'')
+_QUOTE_RE = re.compile(
+    r'"([^"\\]*(?:\\.[^"\\]*)*)"'
+    r"|(?<!\w)'([^'\\]*(?:\\.[^'\\]*)*)'(?!\w)"
+)
 _DECISIONS = ("DECLINE", "HOLD", "APPROVE")
+_REASON_PHRASES: list[tuple[str, str]] = [
+    ("account takeover", "ACCOUNT_TAKEOVER"),
+    ("mule activity", "MULE_ACTIVITY"),
+    ("social engineering scam", "SOCIAL_ENGINEERING_SCAM"),
+    ("card testing", "CARD_TESTING"),
+    ("dormant reactivation", "DORMANT_REACTIVATION"),
+    ("no fraud reason", "NONE"),
+]
 _CACHE: dict[str, CompiledRuleset] = {}
 
 LlmFallbackFn = Callable[[dict[str, Any]], Awaitable[CompiledRuleset | None] | CompiledRuleset | None]
@@ -36,20 +47,27 @@ def _extract_quoted_literals(text: str) -> tuple[str, list[str]]:
 
 
 def _restore_literal(token: str, literals: list[str]) -> Any:
-    m = re.fullmatch(r"__qlit_(\d+)__", token.strip().lower())
+    s = token.strip()
+    m = re.search(r"__qlit_(\d+)__", s, flags=re.IGNORECASE)
     if m:
         idx = int(m.group(1))
         if 0 <= idx < len(literals):
             return literals[idx]
-    return _parse_scalar(token)
+
+    # Strip trailing unit words like "taka" or "minutes" after a number
+    m_num_unit = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*(?:taka|minutes?|mins?|hours?|hrs?|days?)", s, flags=re.IGNORECASE)
+    if m_num_unit:
+        s = m_num_unit.group(1)
+
+    return _parse_scalar(s)
 
 
 def _parse_scalar(raw_val: str) -> Any:
     s = raw_val.strip()
     low = s.lower()
-    if low in ("true",):
+    if low == "true":
         return True
-    if low in ("false",):
+    if low == "false":
         return False
     if low in ("null", "none", "missing"):
         return None
@@ -64,17 +82,17 @@ def _parse_list_items(raw_list: str, literals: list[str]) -> list[Any]:
     inner = raw_list.strip()
     if (inner.startswith("[") and inner.endswith("]")) or (inner.startswith("(") and inner.endswith(")")):
         inner = inner[1:-1]
-    parts = [p.strip() for p in re.split(r",|\bor\b", inner, flags=re.IGNORECASE) if p.strip()]
+    inner = re.sub(r"^(?:of\s+)?(?:these\s*:?\s*)?", "", inner.strip(), flags=re.IGNORECASE)
+    parts = [p.strip() for p in re.split(r",", inner) if p.strip()]
     return [_restore_literal(p, literals) for p in parts]
 
 
-def _split_top_level(expr: str, sep_word: str) -> list[str]:
+def _split_top_level(expr: str, sep_pattern: str) -> list[str]:
     parts: list[str] = []
     depth = 0
     i = 0
     start = 0
-    low = expr.lower()
-    sep_len = len(sep_word)
+    regex = re.compile(sep_pattern, flags=re.IGNORECASE)
 
     while i < len(expr):
         ch = expr[i]
@@ -82,13 +100,11 @@ def _split_top_level(expr: str, sep_word: str) -> list[str]:
             depth += 1
         elif ch == ")":
             depth = max(0, depth - 1)
-        elif depth == 0 and low.startswith(sep_word, i):
-            before_ok = i == 0 or not (low[i - 1].isalnum() or low[i - 1] == "_")
-            after_pos = i + sep_len
-            after_ok = after_pos >= len(low) or not (low[after_pos].isalnum() or low[after_pos] == "_")
-            if before_ok and after_ok:
+        elif depth == 0:
+            m = regex.match(expr, i)
+            if m:
                 parts.append(expr[start:i].strip())
-                i = after_pos
+                i = m.end()
                 start = i
                 continue
         i += 1
@@ -117,43 +133,128 @@ def _strip_outer_parens(expr: str) -> str:
     return s
 
 
-def _extract_outcome(text_norm: str) -> tuple[str, str, bool]:
-    # Ignore window tokens like "30m" or "60m" so "m" never collides with keywords
-    cleaned_for_outcome = re.sub(r"\b\d+\s*m\b", " ", text_norm)
+def _extract_outcome_and_stop(text_norm: str) -> tuple[str, str, bool, bool]:
+    cleaned = re.sub(r"\b\d+\s*m\b", " ", text_norm)
 
     decision: str | None = None
     for d in _DECISIONS:
-        if re.search(rf"\b{d.lower()}\b", cleaned_for_outcome):
+        if re.search(rf"\b{d.lower()}\b", cleaned):
             decision = d
             break
 
     if decision is None:
         raise CompilationError("Unable to determine rule decision (DECLINE/HOLD/APPROVE)")
 
-    freeze = bool(re.search(r"\bfreeze\b", cleaned_for_outcome))
+    freeze = bool(re.search(r"\bfreeze\s+the\s+account\b|\bfreeze\b", cleaned))
+
+    if re.search(r"\bdon'?t\s+check\s+any\s+further\s+rules\b|\bstop\b", cleaned):
+        stop = True
+    elif re.search(r"\bkeep\s+checking\s+the\s+rest\b", cleaned):
+        stop = False
+    else:
+        stop = False
 
     reason = f"RULE_{decision}"
-    m_reason = re.search(r"\breason(?:\s+code)?\s*(?:is|=|:)?\s*([a-z0-9_-]+)\b", cleaned_for_outcome)
-    if m_reason:
-        reason = m_reason.group(1).upper()
+    for phrase, code in _REASON_PHRASES:
+        if phrase in cleaned:
+            reason = code
+            break
     else:
-        m_code = re.search(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b", cleaned_for_outcome)
-        if m_code and m_code.group(1).upper() not in ("DECLINE", "HOLD", "APPROVE", "FREEZE"):
-            reason = m_code.group(1).upper()
+        m_reason = re.search(r"\breason(?:\s+code)?\s*(?:is|=|:)?\s*([a-z0-9_-]+)\b", cleaned)
+        if m_reason:
+            reason = m_reason.group(1).upper()
+        else:
+            m_code = re.search(r"\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b", cleaned)
+            if m_code and m_code.group(1).upper() not in ("DECLINE", "HOLD", "APPROVE", "FREEZE"):
+                reason = m_code.group(1).upper()
 
-    return decision, reason, freeze
+    return decision, reason, freeze, stop
+
+
+def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, Any] | None:
+    s = clause.strip().rstrip(". ,;")
+    low = s.lower()
+
+    # "the customer's SIM was swapped <N> minutes ago or less"
+    m_sim = re.match(
+        r"^(?:(?:the\s+customer'?s|their)\s+)?(?:latest\s+)?sim\s+(?:was\s+)?swap(?:ped)?\s+(?:was\s+)?(\d+)\s+minutes?\s+ago\s+or\s+less$",
+        low,
+    )
+    if m_sim:
+        return {"fact": "f.mins_since_sim_swap", "op": "lte", "value": int(m_sim.group(1))}
+
+    # "it's a transfer to a payee they have never paid before"
+    if re.search(r"\btransfer\b.*\bnever\s+paid\s+before\b", low):
+        return {"fact": "counterparty.is_new", "op": "eq", "value": True}
+
+    # "<N> or more outgoing payments ... in the <W> minutes before this one"
+    m_out_cnt = re.match(
+        r"^(?:the\s+account\s+has\s+(?:already\s+)?(?:sent|made)\s+|there\s+(?:are|were)\s+)?(\d+)\s+or\s+more\s+outgoing\s+payments?(?:\s*\([^)]*\))?(?:\s+from\s+the\s+same\s+account)?\s+in\s+the\s+(\d+)\s+minutes?\s+before\s+(?:this\s+one|this\s+event)$",
+        low,
+    )
+    if m_out_cnt:
+        threshold = int(m_out_cnt.group(1))
+        win = int(m_out_cnt.group(2))
+        return {"fact": f"f.out_count_{win}m", "op": "gte", "value": threshold}
+
+    # "failed to log in <N> or more times in the <W> minutes before this event"
+    m_fail_login = re.match(
+        r"^(?:the\s+customer\s+has\s+)?failed\s+to\s+log\s+in\s+(\d+)\s+or\s+more\s+times?\s+in\s+the\s+(\d+)\s+minutes?\s+before\s+(?:this\s+event|this\s+one)$",
+        low,
+    )
+    if m_fail_login:
+        threshold = int(m_fail_login.group(1))
+        win = int(m_fail_login.group(2))
+        return {"fact": f"f.failed_logins_{win}m", "op": "gte", "value": threshold}
+
+    # "the amount is <N> Taka or more" / "at least <N> Taka"
+    m_amt_gte = re.match(
+        r"^(?:the\s+)?amount\s+is\s+(\d+)\s*(?:taka)?\s+or\s+more$|^at\s+least\s+(\d+)\s*(?:taka)?$",
+        low,
+    )
+    if m_amt_gte:
+        val = int(m_amt_gte.group(1) or m_amt_gte.group(2))
+        return {"fact": "event.amount", "op": "gte", "value": val}
+
+    # "the amount is at least <N> Taka"
+    m_amt_at_least = re.match(r"^(?:the\s+)?amount\s+is\s+at\s+least\s+(\d+)\s*(?:taka)?$", low)
+    if m_amt_at_least:
+        return {"fact": "event.amount", "op": "gte", "value": int(m_amt_at_least.group(1))}
+
+    # "this account already made at least <N> outgoing payment(s) (...) in the <W> minutes before this one"
+    m_out_at_least = re.match(
+        r"^(?:this|the)\s+account\s+(?:has\s+)?(?:already\s+)?(?:sent|made)\s+at\s+least\s+(\d+)\s+outgoing\s+payments?(?:\s*\([^)]*\))?\s+in\s+the\s+(\d+)\s+minutes?\s+before\s+(?:this\s+one|this\s+event)$",
+        low,
+    )
+    if m_out_at_least:
+        return {"fact": f"f.out_count_{int(m_out_at_least.group(2))}m", "op": "gte", "value": int(m_out_at_least.group(1))}
+
+    return None
 
 
 def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
     s = _strip_outer_parens(clause)
+    s = re.sub(r"\bon\s+top\s+of\s+(?:both\s+of\s+those|that)\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip(" ,;")
+    # protect boundary phrases "or more" / "or less" from the boolean OR split
+    s = re.sub(r"\bor\s+(more|less)\b", r"or_\1", s, flags=re.IGNORECASE).strip(" ,;")
     low = s.lower()
+
+    # Handle "<fact> is missing or null" before splitting on "or"
+    m_miss_or_null = re.match(r"^([a-z0-9_.]+)\s+is\s+missing\s+or\s+null$", low)
+    if m_miss_or_null:
+        return {"op": "is_missing", "fact": m_miss_or_null.group(1)}
 
     if not s or low in ("empty all", "empty_all", "empty", "none", "true", "always"):
         return {"op": "all", "clauses": []}
     if low in ("empty any", "empty_any", "false", "never"):
         return {"op": "any", "clauses": []}
 
-    # Negation wrapper: "not <expr>"
+    # Negation wrappers: "it is not the case that ..." or "not ..."
+    m_it_not = re.match(r"^it\s+is\s+not\s+the\s+case\s+that\s+(.+)$", s, flags=re.IGNORECASE)
+    if m_it_not:
+        return {"op": "not", "child": _parse_condition_clause(m_it_not.group(1), literals)}
+
     m_not = re.match(r"^not\s+(.+)$", s, flags=re.IGNORECASE)
     if m_not:
         return {"op": "not", "child": _parse_condition_clause(m_not.group(1), literals)}
@@ -165,50 +266,76 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
         body = _strip_outer_parens(m_hdr.group(2))
         if not body or body.lower() in ("empty", "none"):
             return {"op": grp_op, "clauses": []}
-        sep_word = "and" if grp_op == "all" else "or"
-        sub_parts = _split_top_level(body, sep_word)
+        sep_pat = r"\s+and\s+" if grp_op == "all" else r"\s+or\s+"
+        sub_parts = _split_top_level(body, sep_pat)
         if len(sub_parts) > 1:
             return {"op": grp_op, "clauses": [_parse_condition_clause(p, literals) for p in sub_parts]}
         return {"op": grp_op, "clauses": [_parse_condition_clause(body, literals)]}
 
+    # "either <A> or <B>"
+    m_either = re.match(r"^either\s+(.+)$", s, flags=re.IGNORECASE)
+    if m_either:
+        or_sub = _split_top_level(m_either.group(1), r"\s+or\s+")
+        if len(or_sub) > 1:
+            return {"op": "any", "clauses": [_parse_condition_clause(p, literals) for p in or_sub]}
+
+    # "A and either B or C": split top-level AND first so the either-group stays an any-group
+    if re.search(r"\band\s+either\b", s, flags=re.IGNORECASE):
+        _and_first = _split_top_level(s, r"\s+and\s+")
+        if len(_and_first) > 1:
+            return {"op": "all", "clauses": [_parse_condition_clause(p, literals) for p in _and_first]}
+
     # Top-level boolean combinators: "or" first (lower precedence), then "and"
-    or_parts = _split_top_level(s, "or")
+    or_parts = _split_top_level(s, r"\s+or\s+")
     if len(or_parts) > 1:
         return {"op": "any", "clauses": [_parse_condition_clause(p, literals) for p in or_parts]}
 
-    and_parts = _split_top_level(s, "and")
+    and_parts = _split_top_level(s, r"\s+and\s+")
     if len(and_parts) > 1:
         return {"op": "all", "clauses": [_parse_condition_clause(p, literals) for p in and_parts]}
 
+    s = re.sub(r"\bor_(more|less)\b", r"or \1", s, flags=re.IGNORECASE).strip(" ,;")
+    low = s.lower()
+    natural = _map_natural_phrase_to_leaf(s, literals)
+    if natural is not None:
+        return natural
+
     # is_missing
-    m_missing = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+missing|missing)$", low)
+    m_missing = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+missing(?:\s+or\s+null)?|missing)$", low)
     if m_missing:
         return {"op": "is_missing", "fact": m_missing.group(1)}
 
     # contains_any
-    m_contains = re.match(r"^([a-z0-9_.]+)\s+contains[_\s]+any\s+(.+)$", low)
+    m_contains = re.match(
+        r"^([a-z0-9_.]+)\s+(?:contains[_\s]+any(?:\s+of\s+these,?\s+ignoring\s+case:?)?|contains_any)\s+(.+)$",
+        low,
+    )
     if m_contains:
         fact_name = m_contains.group(1)
         items = _parse_list_items(m_contains.group(2), literals)
         return {"op": "contains_any", "fact": fact_name, "values": items}
 
-    # in / not in list
-    m_in = re.match(r"^([a-z0-9_.]+)\s+(not\s+in|in)\s+(.+)$", low)
+    # in / not_in list
+    m_in = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+one\s+of|in)\s+(.+)$", low)
     if m_in:
         fact_name = m_in.group(1)
-        negated = m_in.group(2).startswith("not")
-        items = _parse_list_items(m_in.group(3), literals)
-        node = {"op": "in", "fact": fact_name, "values": items}
-        return {"op": "not", "child": node} if negated else node
+        items = _parse_list_items(m_in.group(2), literals)
+        return {"op": "in", "fact": fact_name, "values": items}
+
+    m_not_in = re.match(r"^([a-z0-9_.]+)\s+(?:is\s+none\s+of|not[_\s]+in)\s+(.+)$", low)
+    if m_not_in:
+        fact_name = m_not_in.group(1)
+        items = _parse_list_items(m_not_in.group(2), literals)
+        return {"op": "not_in", "fact": fact_name, "values": items}
 
     # Symbolic & word comparison operators
     op_patterns: list[tuple[str, str]] = [
         (r"^([a-z0-9_.]+)\s*(?:>=|at\s+least|gte)\s*(.+)$", "gte"),
-        (r"^([a-z0-9_.]+)\s*(?:<=|at\s+most|lte)\s*(.+)$", "lte"),
-        (r"^([a-z0-9_.]+)\s*(?:!=|<>|not\s+equal(?:\s+to)?|neq)\s*(.+)$", "neq"),
+        (r"^([a-z0-9_.]+)\s*(?:<=|no\s+more\s+than|at\s+most|lte)\s*(.+)$", "lte"),
+        (r"^([a-z0-9_.]+)\s*(?:!=|<>|is\s+not\s+equal(?:\s+to)?|is\s+something\s+other\s+than|not\s+equal(?:\s+to)?|neq)\s*(.+)$", "neq"),
         (r"^([a-z0-9_.]+)\s*(?:==|=|equals?|eq|is)\s*(.+)$", "eq"),
-        (r"^([a-z0-9_.]+)\s*(?:>|greater\s+than|above|over|gt)\s*(.+)$", "gt"),
-        (r"^([a-z0-9_.]+)\s*(?:<|less\s+than|below|under|lt)\s*(.+)$", "lt"),
+        (r"^([a-z0-9_.]+)\s*(?:>|more\s+than|greater\s+than|gt)\s*(.+)$", "gt"),
+        (r"^([a-z0-9_.]+)\s*(?:<|less\s+than|lt)\s*(.+)$", "lt"),
     ]
     for pattern, op_name in op_patterns:
         m_cmp = re.match(pattern, low)
@@ -216,7 +343,9 @@ def _parse_condition_clause(clause: str, literals: list[str]) -> dict[str, Any]:
             fact_name = m_cmp.group(1)
             rhs = _restore_literal(m_cmp.group(2), literals)
             return {
+                "fact": fact_name,
                 "op": op_name,
+                "value": rhs,
                 "left": {"fact": fact_name},
                 "right": rhs,
             }
@@ -261,20 +390,23 @@ def _compile_single_rule(raw_rule: Any, index: int) -> CompiledRule:
     masked, literals = _extract_quoted_literals(text)
     norm = re.sub(r"\s+", " ", masked.strip().lower())
 
-    decision, reason, freeze = _extract_outcome(norm)
+    decision, reason, freeze, parsed_stop = _extract_outcome_and_stop(norm)
+    final_stop = stop or parsed_stop
 
     cond_part = norm
     if re.search(r"\b(?:if|when)\b", norm):
         parts = re.split(r"\b(?:if|when)\b", norm, maxsplit=1)
         after_if = parts[1].strip()
-        after_if = re.split(r"\b(?:then\s+)?(?:decline|hold|approve)\b", after_if, maxsplit=1)[0].strip()
+        after_if = re.split(
+            r",\s*(?:then\s+)?(?:decline|hold|approve)\b|\bthen\s+(?:decline|hold|approve)\b",
+            after_if,
+            maxsplit=1,
+        )[0].strip()
         after_if = re.sub(r"[,;]+$", "", after_if).strip()
         cond_part = after_if
     else:
-        cond_part = re.sub(r"\b(?:decline|hold|approve)\b", " ", cond_part)
-        cond_part = re.sub(r"\bfreeze\b", " ", cond_part)
-        cond_part = re.sub(r"\breason(?:\s+code)?\s*(?:is|=|:)?\s*[a-z0-9_-]+\b", " ", cond_part)
-        cond_part = re.sub(r"\s+", " ", cond_part).strip(" ,;")
+        cond_part = re.split(r"\bwhen\b", norm, maxsplit=1)[-1].strip()
+        cond_part = re.sub(r"\s+once\s+that\s+matches.*$", "", cond_part).strip(" ,;")
 
     when_ast = _parse_condition_clause(cond_part, literals)
     then_ast = {
@@ -288,7 +420,7 @@ def _compile_single_rule(raw_rule: Any, index: int) -> CompiledRule:
         enabled=enabled,
         when=when_ast,
         then=then_ast,
-        stop=stop,
+        stop=final_stop,
     )
 
 
