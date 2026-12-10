@@ -198,13 +198,13 @@ def _map_natural_phrase_to_leaf(clause: str, literals: list[str]) -> dict[str, A
         fact = "f.card_cnt_5m" if win == 5 else f"f.card_count_{win}m"
         return {"fact": fact, "op": "gte", "value": cnt}
 
-    # "it is sent by RTGS" / "sent by ATAS" (preserve exact case from original clause s)
+    # "it is sent by RTGS" / "sent by ATAS"
     m_rail = re.match(r"^(?:it\s+is\s+)?sent\s+by\s+(.+)$", s, flags=re.IGNORECASE)
     if m_rail:
         raw_rail = m_rail.group(1).strip()
         val = _restore_literal(raw_rail, literals)
         if isinstance(val, str) and not re.search(r"__qlit_\d+__", raw_rail, flags=re.IGNORECASE):
-            val = raw_rail.upper() if raw_rail.isalpha() and raw_rail.isupper() else raw_rail
+            val = val.upper()
         return {"fact": "event.rail", "op": "eq", "value": val}
 
     # "the customer segment is one of these: ..."
