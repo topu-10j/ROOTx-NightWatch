@@ -48,13 +48,38 @@ def strict_json_equal(left: Any, right: Any) -> bool:
     return left == right
 
 
+def _distinct_key(value: Any) -> Any:
+    """Build a hashable key with the same equality rules as strict_json_equal."""
+    if value is MISSING:
+        return ("missing",)
+    if value is None:
+        return ("null",)
+    if isinstance(value, bool):
+        return ("bool", value)
+    if is_json_number(value):
+        # Python numeric hashing/equality intentionally treats 1 and 1.0 alike,
+        # while the explicit tag keeps True distinct from 1.
+        return ("number", value)
+    if isinstance(value, str):
+        return ("string", value)
+    if isinstance(value, list):
+        return ("array", tuple(_distinct_key(item) for item in value))
+    if isinstance(value, dict):
+        return ("object", frozenset((key, _distinct_key(item)) for key, item in value.items()))
+    # Non-JSON values are not expected from Event payloads; retain type safety.
+    return ("other", type(value), repr(value))
+
+
 def distinct_values(values: Iterable[Any]) -> list[Any]:
-    """Return first-seen distinct JSON values using strict JSON type equality."""
+    """Return first-seen distinct JSON values in expected O(n) time."""
     result: list[Any] = []
+    seen: set[Any] = set()
     for value in values:
         if value is MISSING or value is None:
             continue
-        if not any(strict_json_equal(value, existing) for existing in result):
+        key = _distinct_key(value)
+        if key not in seen:
+            seen.add(key)
             result.append(value)
     return result
 
